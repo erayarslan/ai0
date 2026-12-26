@@ -57,7 +57,7 @@ curl -fsSL https://raw.githubusercontent.com/erayarslan/ai0/main/ai0.sh | sh
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/erayarslan/ai0/main/ai0.ps1)))
 ```
 
-When prompted (`[ai0] Paste session token (hidden):`), paste the `<SID>:<KEY>` token from your agent and hit Enter. The token is hidden while pasted — it never enters shell history or process lists — and `ai0` detaches into the background right away so you can close the terminal.
+When prompted (`[ai0] Paste session token (hidden):`), paste the `<SID>:<KEY>` token from your agent and hit Enter. The token is hidden while pasted — it never enters shell history or process lists — and `ai0` detaches into the background and closes the terminal automatically.
 
 ### 4. Ask your agent to work — or stop the session
 
@@ -94,7 +94,7 @@ You can also stop it locally on the remote PC anytime with `kill <PID>` (Linux/m
 - **Does the session key end up in shell history or `ps`?**
   No. The runner reads `<SID>:<KEY>` from a hidden `/dev/tty` (`stty -echo`) or PowerShell `Read-Host -AsSecureString` prompt, so secrets never touch shell history or process arguments.
 - **Can I approve each command manually instead of auto-approve?**
-  Yes — add `--prompt` on Linux/macOS (`curl ... | sh -s -- --prompt`) or `-Prompt` on Windows to confirm every command interactively. Add `--fg` / `-Fg` to keep logs visible in the foreground.
+  Yes — add `--prompt` on Linux/macOS (`curl ... | sh -s -- --prompt`) or `-Prompt` on Windows to confirm every command interactively. Add `--fg` / `-Fg` to keep logs visible in the foreground, or `--keep-open` / `-KeepOpen` to keep the terminal open in background mode.
 - **Can I run my own relay instead of `ppng.io`?**
   Yes, with one Docker command:
   ```sh

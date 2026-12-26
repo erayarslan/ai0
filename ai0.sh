@@ -16,6 +16,7 @@ AI0_SID="${AI0_SID:-}"
 AI0_KEY="${AI0_KEY:-}"
 AI0_BG="${AI0_BG:-1}"
 AI0_AUTO="${AI0_AUTO:-1}"
+AI0_KEEP_OPEN="${AI0_KEEP_OPEN:-0}"
 AI0_POLL_TIMEOUT="${AI0_POLL_TIMEOUT:-55}"
 AI0_MAX_IDLE="${AI0_MAX_IDLE:-1800}"
 AI0_DEFAULT_CMD_TIMEOUT="${AI0_DEFAULT_CMD_TIMEOUT:-60}"
@@ -34,8 +35,9 @@ If credentials are omitted, ai0 reads <SID>:<KEY> from a hidden /dev/tty prompt
 so secrets never land in shell history or process arguments (ps aux).
 
 Options:
-  --bg           Run detached in background with auto-approve (default; survives terminal close, not reboot)
+  --bg           Run detached in background with auto-approve and auto-close terminal (default)
   --fg           Stay in foreground (auto-approve by default; Ctrl+C disconnects)
+  --keep-open    Keep launching terminal open in background mode
   --auto         Auto-approve commands without prompting (default)
   --prompt       Require interactive [y/N/a/q] per-command approval in foreground (implies --fg)
   --relay URL    Override Piping Server relay (default: https://ppng.io)
@@ -51,6 +53,10 @@ while [ $# -gt 0 ]; do
             ;;
         --fg)
             AI0_BG=0
+            shift
+            ;;
+        --keep-open)
+            AI0_KEEP_OPEN=1
             shift
             ;;
         --auto)
@@ -841,6 +847,31 @@ while :; do
 done
 }
 
+close_parent_terminal() {
+    [ "${AI0_KEEP_OPEN:-0}" = "0" ] || return 0
+    [ -t 1 ] || return 0
+    [ -n "${PPID:-}" ] || return 0
+    _cp_comm="$(ps -p "$PPID" -o comm= 2>/dev/null | sed 's#.*/##; s/^-//')"
+    case "$_cp_comm" in
+        bash|zsh|fish|sh|dash|ksh|tcsh|csh|ash) ;;
+        *) return 0 ;;
+    esac
+    _cp_args="$(ps -p "$PPID" -o args= 2>/dev/null || true)"
+    _cp_first=1
+    for _cp_tok in $_cp_args; do
+        if [ "$_cp_first" -eq 1 ]; then
+            _cp_first=0
+            continue
+        fi
+        case "$_cp_tok" in
+            -c) return 0 ;;
+            -*) ;;
+            *) return 0 ;;
+        esac
+    done
+    kill -HUP "$PPID" 2>/dev/null || true
+}
+
 # --- Entrypoint: detach cleanly in background by default, or run in foreground with --fg ---
 if [ "$AI0_BG" = "1" ]; then
     _short="$(printf '%s' "$AI0_SID" | cut -c1-8)"
@@ -851,8 +882,9 @@ if [ "$AI0_BG" = "1" ]; then
     : > "$AI0_LOGFILE"
     chmod 600 "$AI0_LOGFILE" 2>/dev/null || true
 
-    # Fork detached subshell ignoring SIGHUP with all stdio redirected away from TTY.
-    # Works identically for both `sh ai0.sh` and in-memory `sh -c "$(curl ...)"`.
+    # Ignore SIGHUP BEFORE fork so the background subshell inherits SIG_IGN atomically
+    # even if the launching terminal closes immediately after fork.
+    trap '' HUP
     (
         trap '' HUP
         ai0_run
@@ -863,9 +895,10 @@ if [ "$AI0_BG" = "1" ]; then
         chmod 600 "$AI0_PIDFILE" 2>/dev/null || true
     fi
 
-    echo "[ai0] Running in background (PID=${_bg_pid}) — safe to close this terminal."
+    echo "[ai0] Running in background (PID=${_bg_pid}) — closing terminal."
     echo "[ai0] Ephemeral session: stops on agent close, idle (${AI0_MAX_IDLE}s), reboot, or: kill ${_bg_pid}"
     echo "[ai0] Live log: tail -f ${AI0_LOGFILE}"
+    close_parent_terminal
     exit 0
 else
     ai0_run

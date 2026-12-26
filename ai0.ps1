@@ -13,6 +13,7 @@ param(
     [Parameter(Position = 0)] [string]$Sid = $env:AI0_SID,
     [Parameter(Position = 1)] [string]$Key = $env:AI0_KEY,
     [switch]$Fg,
+    [switch]$KeepOpen,
     [switch]$Auto,
     [switch]$Prompt,
     [switch]$BgChild,
@@ -39,6 +40,7 @@ if ($env:AI0_AUTO -eq "0") { $AutoApprove = $false }
 if ($Prompt) { $AutoApprove = $false; $Fg = $true }
 if ($Auto -or ($env:AI0_AUTO -eq "1")) { $AutoApprove = $true }
 if ($env:AI0_BG -eq "0") { $Fg = $true }
+if ($env:AI0_KEEP_OPEN -eq "1") { $KeepOpen = $true }
 $Relay = $Relay.TrimEnd('/')
 
 if ((-not [string]::IsNullOrWhiteSpace($Sid)) -and $Sid.Contains(":") -and [string]::IsNullOrWhiteSpace($Key)) {
@@ -180,10 +182,18 @@ if ((-not $Fg) -and (-not $BgChild)) {
         [System.IO.File]::WriteAllText($bgPidFile, "${bgPid}`n", $Utf8NoBom)
     }
 
-    Write-Host "[ai0] Running in background (PID=${bgPid}) - safe to close this terminal."
+    if ($KeepOpen) {
+        Write-Host "[ai0] Running in background (PID=${bgPid}) - safe to close this terminal."
+        Write-Host "[ai0] Ephemeral session: stops on agent close, idle (${MaxIdleSec}s), reboot, or: Stop-Process -Id ${bgPid}"
+        Write-Host "[ai0] Live log: Get-Content -Wait `"$bgLog`""
+        return
+    }
+
+    Write-Host "[ai0] Running in background (PID=${bgPid}) - closing terminal."
     Write-Host "[ai0] Ephemeral session: stops on agent close, idle (${MaxIdleSec}s), reboot, or: Stop-Process -Id ${bgPid}"
     Write-Host "[ai0] Live log: Get-Content -Wait `"$bgLog`""
-    return
+    [Console]::Out.Flush()
+    [Environment]::Exit(0)
 }
 
 if ($BgChild) {

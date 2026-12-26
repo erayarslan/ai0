@@ -19,7 +19,9 @@ Always resolve `<skill-dir>/scripts/ai0-agent.sh` relative to the directory cont
 
 ## Workflow
 
-### 1. Start a session (`init`)
+### 1. Start a session (`init`) & start watching (`wait`) immediately
+
+Run `init`:
 
 ```sh
 sh <skill-dir>/scripts/ai0-agent.sh init --repo erayarslan/ai0
@@ -27,7 +29,13 @@ sh <skill-dir>/scripts/ai0-agent.sh init --repo erayarslan/ai0
 
 *(Pass `--relay https://...` if the user wants a self-hosted Piping Server instead of the default `https://ppng.io`.)*
 
-**Always reply to the user with BOTH ready-to-copy connection commands AND the session token in separate fenced code blocks** (one for **Linux / macOS**, one for **Windows PowerShell**, and the **Session token** to paste at the hidden prompt so credentials never enter shell history or `ps aux`):
+**Immediately start `wait` as a background / async shell command in the SAME turn BEFORE replying to the user** (so the relay is already listening and your runtime wakes you up automatically the moment the target PC connects):
+
+```sh
+sh <skill-dir>/scripts/ai0-agent.sh wait <STATE_FILE> 300
+```
+
+Then reply to the user with **ALL THREE ready-to-copy fenced code blocks** (one for **Linux / macOS**, one for **Windows PowerShell**, and the **Session token** to paste at the hidden prompt so credentials never enter shell history or `ps aux`):
 
 - **Linux / macOS**:
   ```sh
@@ -44,15 +52,13 @@ sh <skill-dir>/scripts/ai0-agent.sh init --repo erayarslan/ai0
 
 *(Include any `--relay` / `-Relay` flag printed by `init` if a custom relay was used, and replace `<SID>:<KEY>` with the exact `TOKEN` printed by `init`. Do **not** log or commit the `0600` state file.)*
 
-Start `wait` (Step 2) in the background or right after sending the commands so the encrypted handshake completes as soon as the user pastes the one-liner on the target PC.
+**Important**: Do **NOT** tell the user "tell me when you're connected" — end your turn cleanly after starting the background `wait` command so you automatically wake up and report the connected host (`USER@HOST`, `OS`, `CWD`) as soon as `wait` outputs `CONNECTED=1`.
 
-### 2. Wait for the target PC to connect (`wait`)
+### 2. Connection handshake (`wait` output)
 
-```sh
-sh <skill-dir>/scripts/ai0-agent.sh wait <STATE_FILE> 300
-```
+When the background `wait` command completes, it prints `CONNECTED=1`, `PROTO`, `FEATURES`, `OS`, `ARCH`, `HOST`, `USER`, `CWD`, `SHELL`, and `MODE` (`background`, `auto`, or `approval`). Report the connected machine to the user and proceed immediately with any pending task.
 
-Prints `CONNECTED=1`, `PROTO`, `FEATURES`, `OS`, `ARCH`, `HOST`, `USER`, `CWD`, `SHELL`, and `MODE` (`background`, `auto`, or `approval`). By default, target runners detach into an ephemeral background process with auto-approve enabled, keeping running if the user closes their terminal and exiting cleanly on `close`, idle timeout, `kill`, or reboot (`--fg` / `-Fg` runs in the foreground with auto-approve; `--prompt` / `-Prompt` enables interactive per-command approval).
+By default, target runners detach into an ephemeral background process with auto-approve enabled, automatically close the launching terminal, and exit cleanly on `close`, idle timeout, `kill`, or reboot (`--keep-open` / `-KeepOpen` keeps the terminal open in background mode; `--fg` / `-Fg` runs in the foreground with auto-approve; `--prompt` / `-Prompt` enables interactive per-command approval).
 
 ### 3. Run commands on the target PC (`exec`)
 

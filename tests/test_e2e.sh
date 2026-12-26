@@ -180,18 +180,22 @@ TMP_BASE="${TMP_BASE%/}"
 BG_PIDFILE="${TMP_BASE}/ai0-${BG_SHORT}.pid"
 BG_LOGFILE="${TMP_BASE}/ai0-${BG_SHORT}.log"
 
-# Launch `cat ai0.sh | sh -s -- --relay ...` inside a real PTY, feed <SID>:<KEY>
-# to the hidden /dev/tty prompt (asserting stty -echo hid it), wait for parent exit,
-# then IMMEDIATELY close the PTY master FD (delivering SIGHUP to the session).
+# Launch a real interactive bash inside a PTY, run `cat ai0.sh | sh -s -- --relay ...`,
+# feed <SID>:<KEY> to the hidden /dev/tty prompt (asserting stty -echo hid it),
+# and verify ai0 automatically closes the interactive shell while the detached worker survives!
 python3 - "$TARGET" "$AI0_SID" "$AI0_KEY" "$AI0_RELAY" <<'PY'
 import os, pty, select, sys, time
 
 script_path, sid, key, relay = sys.argv[1:5]
 pid, master_fd = pty.fork()
 if pid == 0:
-    os.execvp("sh", ["sh", "-c", f'cat "{script_path}" | sh -s -- --relay "{relay}"'])
+    os.execvp("bash", ["bash", "--norc", "--noprofile", "-i"])
+time.sleep(0.3)
+os.write(master_fd, f'cat "{script_path}" | sh -s -- --relay "{relay}"\n'.encode())
+
 out = bytearray()
 sent_tok = False
+shell_closed = False
 deadline = time.time() + 15.0
 while time.time() < deadline:
     r, _, _ = select.select([master_fd], [], [], 0.2)
@@ -208,6 +212,7 @@ while time.time() < deadline:
             break
     wpid, _ = os.waitpid(pid, os.WNOHANG)
     if wpid == pid:
+        shell_closed = True
         while True:
             r2, _, _ = select.select([master_fd], [], [], 0.1)
             if not r2:
@@ -220,13 +225,19 @@ while time.time() < deadline:
             except OSError:
                 break
         break
-os.close(master_fd)  # Simulates closing the terminal window (SIGHUP!)
+
+if not shell_closed:
+    time.sleep(0.3)
+    wpid, _ = os.waitpid(pid, os.WNOHANG)
+    shell_closed = (wpid == pid)
+os.close(master_fd)
 txt = out.decode(errors="replace")
 assert sent_tok, f"did not see hidden token prompt: {txt!r}"
 assert key not in txt, f"SECRET KEY ECHOED TO PTY! {txt!r}"
 assert sid not in txt, f"SESSION ID ECHOED TO PTY! {txt!r}"
 assert "Running in background" in txt, f"unexpected launch output: {txt!r}"
-print("   OK Piped sh hidden /dev/tty token prompt (zero echo) + PTY closed cleanly")
+assert shell_closed, f"interactive shell did not auto-close! {txt!r}"
+print("   OK Piped sh hidden token prompt (zero echo) + interactive terminal auto-closed cleanly")
 PY
 
 sleep 1
