@@ -392,12 +392,6 @@ ai0_run() {
     if [ "$AI0_BG" = "1" ]; then
         trap '' HUP
         AI0_AUTO=1
-        if [ -n "$AI0_PIDFILE" ]; then
-            _real_pid="$(sh -c 'echo $PPID')"
-            umask 077
-            printf '%s\n' "$_real_pid" > "$AI0_PIDFILE"
-            chmod 600 "$AI0_PIDFILE" 2>/dev/null || true
-        fi
     fi
 
     AI0_CWD="$(pwd)"
@@ -418,8 +412,7 @@ ai0_run() {
     echo " Relay : ${AI0_RELAY}"
     echo " Mode  : ${_mode_label}"
     if [ "$AI0_BG" = "1" ]; then
-        _real_pid="$(sh -c 'echo $PPID')"
-        echo " PID   : ${_real_pid}"
+        echo " PIDF  : ${AI0_PIDFILE}"
     else
         echo " Press Ctrl+C at any time to disconnect."
     fi
@@ -817,7 +810,7 @@ if [ "$AI0_BG" = "1" ]; then
         ai0_run
     ) </dev/null >>"$AI0_LOGFILE" 2>&1 &
     _bg_pid=$!
-    if kill -0 "$_bg_pid" 2>/dev/null && [ ! -s "$AI0_PIDFILE" ]; then
+    if kill -0 "$_bg_pid" 2>/dev/null; then
         printf '%s\n' "$_bg_pid" > "$AI0_PIDFILE"
         chmod 600 "$AI0_PIDFILE" 2>/dev/null || true
     fi
