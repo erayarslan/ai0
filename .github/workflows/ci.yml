@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  unix:
+    name: Unix E2E (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run full Unix E2E test suite against local rendezvous relay
+        run: |
+          python3 tests/local_relay.py 127.0.0.1 8765 &
+          RELAY_PID=$!
+          trap 'kill "$RELAY_PID" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8765/healthz >/dev/null 2>&1 && break
+            sleep 0.2
+          done
+          AI0_RELAY=http://127.0.0.1:8765 bash tests/test_e2e.sh
+
+  windows:
+    name: Windows PowerShell E2E
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run full Windows PowerShell E2E test suite against local rendezvous relay
+        shell: bash
+        run: |
+          python tests/local_relay.py 127.0.0.1 8765 &
+          RELAY_PID=$!
+          trap 'kill "$RELAY_PID" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8765/healthz >/dev/null 2>&1 && break
+            sleep 0.2
+          done
+          AI0_RELAY=http://127.0.0.1:8765 bash tests/test_win_e2e.sh

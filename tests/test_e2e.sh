@@ -53,7 +53,7 @@ assert hmac.new(mac_key.encode(), f"v1:file-push-1:1:{iv}:{ct_b64}".encode(), ha
 print("   OK Encrypt-then-MAC binary roundtrip, cross-runtime HMAC, tamper & replay binding verified")
 PY
 
-echo "=== 3. Live end-to-end streaming & file-transfer session over https://ppng.io ==="
+echo "=== 3. Live end-to-end streaming & file-transfer session over ${AI0_RELAY:-https://ppng.io} ==="
 INIT_OUT="$(sh "$AGENT" init --repo erayarslan/ai0)"
 STATE_FILE="$(printf '%s\n' "$INIT_OUT" | awk -F= '/^STATE_FILE=/{print $2}')"
 [ -r "$STATE_FILE" ] || fail "missing state file"
@@ -61,7 +61,7 @@ STATE_FILE="$(printf '%s\n' "$INIT_OUT" | awk -F= '/^STATE_FILE=/{print $2}')"
 . "$STATE_FILE"
 echo "   Session initialized: SID=${AI0_SID:0:8}... relay=$AI0_RELAY"
 
-TEST_TMP="$(mktemp -d)"
+TEST_TMP="$(cd "$(mktemp -d)" && pwd -P)"
 TARGET_LOG="${TEST_TMP}/target.log"
 TARGET_PID=""
 cleanup_test() {
@@ -175,8 +175,10 @@ BG_STATE="$(printf '%s\n' "$BG_INIT" | awk -F= '/^STATE_FILE=/{print $2}')"
 # shellcheck disable=SC1090
 . "$BG_STATE"
 BG_SHORT="${AI0_SID:0:8}"
-BG_PIDFILE="${TMPDIR:-/tmp}/ai0-${BG_SHORT}.pid"
-BG_LOGFILE="${TMPDIR:-/tmp}/ai0-${BG_SHORT}.log"
+TMP_BASE="${TMPDIR:-/tmp}"
+TMP_BASE="${TMP_BASE%/}"
+BG_PIDFILE="${TMP_BASE}/ai0-${BG_SHORT}.pid"
+BG_LOGFILE="${TMP_BASE}/ai0-${BG_SHORT}.log"
 
 # Launch `sh -c "$(cat ai0.sh)" _ <SID> <KEY>` inside a real PTY, wait for parent exit,
 # then IMMEDIATELY close the PTY master FD (delivering SIGHUP to the session).
@@ -268,15 +270,13 @@ fi
 rm -f "$K_LOGFILE"
 echo "   OK Fast-error backoff ($RETRY_LINES retries/1s) & SIGTERM during backoff exited in $((T1 - T0))s"
 
-# Also verify instant SIGTERM while actively blocked in a 45s live HTTPS curl poll on ppng.io
+# Also verify instant SIGTERM while actively blocked in a 45s relay curl poll
 L_SID="$(openssl rand -hex 16)"
 L_KEY="$(openssl rand -hex 32)"
 L_SHORT="$(printf '%s' "$L_SID" | cut -c1-8)"
-L_PIDFILE="${TMPDIR:-/tmp}"
-L_PIDFILE="${L_PIDFILE%/}/ai0-${L_SHORT}.pid"
-L_LOGFILE="${TMPDIR:-/tmp}"
-L_LOGFILE="${L_LOGFILE%/}/ai0-${L_SHORT}.log"
-sh "$TARGET" "$L_SID" "$L_KEY" >/dev/null
+L_PIDFILE="${TMP_BASE}/ai0-${L_SHORT}.pid"
+L_LOGFILE="${TMP_BASE}/ai0-${L_SHORT}.log"
+sh "$TARGET" "$L_SID" "$L_KEY" --relay "$AI0_RELAY" >/dev/null
 sleep 1
 L_PID="$(cat "$L_PIDFILE")"
 T0="$(date +%s)"

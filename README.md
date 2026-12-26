@@ -1,5 +1,6 @@
 # ai0
 
+[![CI](https://github.com/erayarslan/ai0/actions/workflows/ci.yml/badge.svg)](https://github.com/erayarslan/ai0/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-gray.svg)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Linux%20%7C%20macOS%20%7C%20Windows-blue.svg)](#quick-start)
 
