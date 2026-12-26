@@ -80,7 +80,12 @@ while [ $# -gt 0 ]; do
         --fallback)
             [ $# -ge 2 ] || { echo "[ai0] error: --fallback requires a URL" >&2; exit 2; }
             AI0_FALLBACK="$2"
+            [ "$AI0_FALLBACK" = "none" ] && AI0_FALLBACK=""
             shift 2
+            ;;
+        --no-fallback)
+            AI0_FALLBACK=""
+            shift
             ;;
         -h|--help)
             usage
@@ -148,7 +153,9 @@ is_valid_creds() {
 }
 
 parse_token() {
-    _pt_raw="$(printf '%s' "$1" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+    # Strip CR, bracketed-paste escape wrappers (ESC[200~ / ESC[201~), surrounding whitespace & quotes (POSIX + BSD sed safe)
+    _pt_esc="$(printf '\033')"
+    _pt_raw="$(printf '%s' "$1" | tr -d '\r' | sed "s/^[[:space:]]*//; s/[[:space:]]*\$//; s/^${_pt_esc}\\[200~//; s/${_pt_esc}\\[201~\$//; s/^[\"']//; s/[\"']\$//")"
     AI0_SID=""
     AI0_KEY=""
     case "$_pt_raw" in
@@ -161,7 +168,7 @@ parse_token() {
             AI0_KEY="$(printf '%s' "$_pt_raw" | awk '{print $2}')"
             ;;
     esac
-    unset _pt_raw
+    unset _pt_raw _pt_esc
 }
 
 # Support single combined <SID>:<KEY> token argument
@@ -182,7 +189,7 @@ if [ "$_supplied_creds" -eq 0 ] && [ -r /dev/tty ]; then
         _stty_saved="$(stty -g < /dev/tty 2>/dev/null || true)"
         trap 'if [ -n "$_stty_saved" ]; then stty "$_stty_saved" < /dev/tty 2>/dev/null || true; else stty echo < /dev/tty 2>/dev/null || true; fi; printf "\n" > /dev/tty; exit 130' INT TERM
         stty -echo < /dev/tty 2>/dev/null || true
-        printf '[ai0] Paste session token (hidden): ' > /dev/tty
+        printf '\033[?2004l[ai0] Paste session token (hidden): ' > /dev/tty
         _tok=""
         _read_ok=1
         IFS= read -r _tok < /dev/tty || _read_ok=0

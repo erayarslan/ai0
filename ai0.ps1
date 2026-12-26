@@ -16,6 +16,7 @@ param(
     [switch]$KeepOpen,
     [switch]$Auto,
     [switch]$Prompt,
+    [switch]$NoFallback,
     [switch]$BgChild,
     [string]$Relay = $(if ($env:AI0_RELAY) { $env:AI0_RELAY } else { "https://ppng.io" }),
     [string]$Fallback = $(if ($null -ne $env:AI0_FALLBACK) { $env:AI0_FALLBACK } else { "__DEFAULT__" }),
@@ -43,6 +44,7 @@ if ($Auto -or ($env:AI0_AUTO -eq "1")) { $AutoApprove = $true }
 if ($env:AI0_BG -eq "0") { $Fg = $true }
 if ($env:AI0_KEEP_OPEN -eq "1") { $KeepOpen = $true }
 $Relay = $Relay.TrimEnd('/')
+if ($NoFallback) { $Fallback = "" }
 if ($Fallback -eq "__DEFAULT__") {
     if ((-not $PSBoundParameters.ContainsKey("Relay")) -and ($Relay -eq "https://ppng.io")) {
         $Fallback = "https://ntfy.sh"
@@ -50,6 +52,7 @@ if ($Fallback -eq "__DEFAULT__") {
         $Fallback = ""
     }
 }
+if ($Fallback.ToLowerInvariant() -eq "none") { $Fallback = "" }
 $Fallback = $Fallback.TrimEnd('/')
 
 function Test-RelayUrl([string]$U) {
@@ -100,7 +103,7 @@ if (-not $suppliedCreds) {
         } else {
             $tok = [Console]::In.ReadLine()
         }
-        $tok = if ($null -ne $tok) { $tok.Trim() } else { "" }
+        $tok = if ($null -ne $tok) { $tok.Trim().Trim("'", '"') } else { "" }
         $Sid = ""
         $Key = ""
         if ($tok.Contains(":")) {
@@ -856,7 +859,7 @@ try {
             $escapedRc = $rcFile.Replace("'", "''")
             $wrapper = @"
 Remove-Item Env:AI0_SID, Env:AI0_KEY, Env:AI0_RELAY, Env:AI0_FALLBACK, Env:AI0_AUTO -ErrorAction SilentlyContinue
-[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding(`$false)
+try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding(`$false) } catch {}
 Set-Location -LiteralPath '$escapedCwd'
 `$global:LASTEXITCODE = 0
 try {
