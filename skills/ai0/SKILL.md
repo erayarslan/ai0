@@ -12,10 +12,13 @@ description: >-
 
 `ai0` lets any AI agent run commands and transfer files on a user-authorized remote computer (Linux, macOS, or Windows) with **zero accounts, zero server setup, and zero compiled binaries**. All traffic is end-to-end encrypted (AES-256-CBC + HMAC-SHA256 Encrypt-then-MAC with opaque per-frame channel IDs), with **live chunked output streaming**, **target-enforced timeouts**, and **SHA-256-verified binary `push` / `pull`**.
 
-## Helper Script
+## Helper Scripts
 
-All protocol and crypto details are encapsulated in [scripts/ai0-agent.sh](./scripts/ai0-agent.sh) (requires only `sh`, `curl`, and `openssl`).
-Always resolve `<skill-dir>/scripts/ai0-agent.sh` relative to the directory containing this `SKILL.md` file (not the user's current project directory).
+All protocol and crypto details are encapsulated in two wire-identical zero-dependency controllers inside `<skill-dir>/scripts/`:
+- **Linux / macOS / Git Bash / WSL**: [scripts/ai0-agent.sh](./scripts/ai0-agent.sh) (uses `sh`, `curl`, `openssl`)
+- **Native Windows PowerShell** (no Git Bash/WSL needed): [scripts/ai0-agent.ps1](./scripts/ai0-agent.ps1) (uses built-in `.NET` — invoke with `powershell -NoProfile -ExecutionPolicy Bypass -File <skill-dir>/scripts/ai0-agent.ps1 <subcommand> ...`)
+
+Always resolve `<skill-dir>/scripts/ai0-agent.{sh,ps1}` relative to the directory containing this `SKILL.md` file (not the user's current project directory). Both scripts accept the exact same subcommands (`init`, `wait`, `exec`, `push`, `pull`, `close`) and flags.
 
 ## Workflow
 
@@ -24,7 +27,11 @@ Always resolve `<skill-dir>/scripts/ai0-agent.sh` relative to the directory cont
 Run `init`:
 
 ```sh
+# Linux / macOS / Git Bash:
 sh <skill-dir>/scripts/ai0-agent.sh init --repo erayarslan/ai0
+
+# Native Windows PowerShell:
+powershell -NoProfile -ExecutionPolicy Bypass -File <skill-dir>/scripts/ai0-agent.ps1 init --repo erayarslan/ai0
 ```
 
 *(Uses `https://ppng.io` by default with automatic E2EE fallback to `https://ntfy.sh` if `ppng.io` is unreachable. Pass `--relay https://...` to force `https://ntfy.sh` or a self-hosted Piping/ntfy server; custom relays disable public fallback automatically.)*

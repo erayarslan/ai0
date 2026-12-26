@@ -4,6 +4,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 AGENT="$ROOT/skills/ai0/scripts/ai0-agent.sh"
+AGENT_PS1_WIN="$(cygpath -w "$ROOT/skills/ai0/scripts/ai0-agent.ps1")"
 PS1_WIN="$(cygpath -w "$ROOT/ai0.ps1")"
 RELAY="${AI0_RELAY:-https://ppng.io}"
 
@@ -15,16 +16,17 @@ fail() {
 strip_cr() { tr -d '\r'; }
 
 echo "=== 1. Pure 7-bit ASCII & Windows PowerShell 5.1 AST syntax check ==="
-python - "$ROOT/ai0.ps1" <<'PY'
+python - "$ROOT/ai0.ps1" "$ROOT/skills/ai0/scripts/ai0-agent.ps1" <<'PY'
 import sys
-b = open(sys.argv[1], "rb").read()
-bad = [i for i, x in enumerate(b) if x >= 128]
-assert not bad, f"Non-ASCII bytes in ai0.ps1 at {bad[:10]}"
-print(f"   OK ai0.ps1 pure 7-bit ASCII ({len(b)} bytes)")
+for p in sys.argv[1:]:
+    b = open(p, "rb").read()
+    bad = [i for i, x in enumerate(b) if x >= 128]
+    assert not bad, f"Non-ASCII bytes in {p} at {bad[:10]}"
+    print(f"   OK {p.split('/')[-1]} pure 7-bit ASCII ({len(b)} bytes)")
 PY
 
-powershell.exe -NoProfile -Command "\$errs = \$null; [void][System.Management.Automation.Language.Parser]::ParseFile('$PS1_WIN', [ref]\$null, [ref]\$errs); if (\$errs.Count -gt 0) { \$errs | ForEach-Object { Write-Error \$_ }; exit 1 }"
-echo "   OK Windows PowerShell AST parse clean"
+powershell.exe -NoProfile -Command "foreach (\$f in @('$PS1_WIN', '$AGENT_PS1_WIN')) { \$errs = \$null; [void][System.Management.Automation.Language.Parser]::ParseFile(\$f, [ref]\$null, [ref]\$errs); if (\$errs.Count -gt 0) { \$errs | ForEach-Object { Write-Error \$_ }; exit 1 } }"
+echo "   OK Windows PowerShell AST parse clean for ai0.ps1 and ai0-agent.ps1"
 
 BAD_OUT="$(printf 'https://example.com/not-a-token\n' | powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((Get-Content -Raw '$PS1_WIN'))) -Relay '$RELAY'; Write-Host 'HOST_SURVIVED_BAD_TOKEN'" 2>&1 | strip_cr || true)"
 printf '%s\n' "$BAD_OUT" | grep -q "HOST_SURVIVED_BAD_TOKEN" || fail "bad token should not close host or spawn worker: $BAD_OUT"
@@ -171,6 +173,49 @@ PY
     BG_PID=""
     powershell.exe -NoProfile -Command "Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path ([IO.Path]::GetTempPath()) 'ai0-${FB_SHORT}.log')" >/dev/null 2>&1 || true
     echo "   OK Windows ntfy fallback closed cleanly"
+
+    echo "=== 4. Pure Native Windows E2E (ai0-agent.ps1 <-> ai0.ps1, zero sh/curl/openssl) ==="
+    PS_AGENT() { powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$AGENT_PS1_WIN" "$@"; }
+    NA_INIT="$(PS_AGENT init --repo erayarslan/ai0 --relay http://127.0.0.1:1 --fallback "$NTFY_FB" | strip_cr)"
+    NA_STATE="$(printf '%s\n' "$NA_INIT" | awk -F= '/^STATE_FILE=/{print $2}')"
+    NA_TOKEN="$(printf '%s\n' "$NA_INIT" | awk -F= '/^TOKEN=/{print $2}')"
+    NA_SHORT="${NA_TOKEN:0:8}"
+    [ -n "$NA_STATE" ] && [ -n "$NA_TOKEN" ] || fail "ai0-agent.ps1 init failed: $NA_INIT"
+
+    NA_LAUNCH="$(printf '%s\n' "$NA_TOKEN" | powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((Get-Content -Raw '$PS1_WIN'))) -Relay 'http://127.0.0.1:1' -Fallback '$NTFY_FB'" 2>&1 | strip_cr)"
+    NA_PID="$(printf '%s\n' "$NA_LAUNCH" | sed -n 's/.*PID=\([0-9][0-9]*\).*/\1/p' | head -n 1)"
+    [ -n "$NA_PID" ] || fail "failed to launch target for ai0-agent.ps1: $NA_LAUNCH"
+    BG_PID="$NA_PID"
+
+    NA_WAIT="$(PS_AGENT wait "$NA_STATE" 45 | strip_cr)"
+    grep -q "^CONNECTED=1$" <<< "$NA_WAIT" && grep -q "^RELAY=${NTFY_FB}$" <<< "$NA_WAIT" || fail "ai0-agent.ps1 wait/failover failed: $NA_WAIT"
+    echo "   OK ai0-agent.ps1 init + parallel wait race caught ntfy failover"
+
+    NA_R1="$(PS_AGENT exec "$NA_STATE" 'Write-Output "pure_ps_agent_ok"' 30 | strip_cr)"
+    grep -q "^pure_ps_agent_ok$" <<< "$NA_R1" && grep -q "^EXIT=0$" <<< "$NA_R1" || fail "ai0-agent.ps1 exec failed: $NA_R1"
+    echo "   OK ai0-agent.ps1 exec verified"
+
+    NA_SRC="$(cygpath -w "${TEST_TMP}/na_src.bin")"
+    NA_DST_POSIX="${TEST_TMP}/na_dst.bin"
+    NA_DST="$(cygpath -w "$NA_DST_POSIX")"
+    python - "${TEST_TMP}/na_src.bin" <<'PY'
+import os, sys
+open(sys.argv[1], "wb").write(b"\x00\xff\x0a" + os.urandom(12288) + b"\x00")
+PY
+    NA_SHA="$(openssl dgst -sha256 < "${TEST_TMP}/na_src.bin" | awk '{print $NF}')"
+    NA_PO="$(PS_AGENT push "$NA_STATE" "$NA_SRC" "~/ai0-na-${NA_SHORT}.bin" 45 | strip_cr)"
+    grep -q "^EXIT=0$" <<< "$NA_PO" && grep -q "^SHA256=${NA_SHA}$" <<< "$NA_PO" || fail "ai0-agent.ps1 push failed: $NA_PO"
+    NA_DO="$(PS_AGENT pull "$NA_STATE" "~/ai0-na-${NA_SHORT}.bin" "$NA_DST" 45 | strip_cr)"
+    grep -q "^EXIT=0$" <<< "$NA_DO" && grep -q "^SHA256=${NA_SHA}$" <<< "$NA_DO" && cmp -s "${TEST_TMP}/na_src.bin" "$NA_DST_POSIX" || fail "ai0-agent.ps1 pull failed: $NA_DO"
+    powershell.exe -NoProfile -Command "Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path \$HOME 'ai0-na-${NA_SHORT}.bin')" >/dev/null 2>&1 || true
+    echo "   OK ai0-agent.ps1 12 KiB (>4KiB attachment) binary push & pull byte-for-byte identical"
+
+    NA_CL="$(PS_AGENT close "$NA_STATE" | strip_cr)"
+    grep -q "^CLOSED=1$" <<< "$NA_CL" || fail "ai0-agent.ps1 close failed: $NA_CL"
+    sleep 3
+    BG_PID=""
+    powershell.exe -NoProfile -Command "Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path ([IO.Path]::GetTempPath()) 'ai0-${NA_SHORT}.log')" >/dev/null 2>&1 || true
+    echo "   OK ai0-agent.ps1 close exited cleanly"
     ;;
 esac
 

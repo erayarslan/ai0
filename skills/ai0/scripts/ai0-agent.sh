@@ -129,7 +129,7 @@ relay_post_file() {
         -H "Content-Type: text/plain" \
         --data-binary "@${_rp_file}" \
         -o /dev/null -w '%{http_code}' \
-        "${_rp_base}/${_rp_ch}" 2>/dev/null || echo "000")"
+        "${_rp_base}/${_rp_ch}" 2>/dev/null)" || _rp_code="000"
     if [ "$_rp_code" = "200" ] || [ "$_rp_code" = "201" ] || [ "$_rp_code" = "204" ]; then
         return 0
     fi
@@ -208,7 +208,7 @@ relay_get_file() {
     # shellcheck disable=SC2086
     _rg_code="$(curl -sS $_rg_proto --max-time "$_rg_timeout" \
         -o "$_rg_file" -w '%{http_code}' \
-        "${_rg_base}/${_rg_ch}" 2>/dev/null || echo "000")"
+        "${_rg_base}/${_rg_ch}" 2>/dev/null)" || _rg_code="000"
     if [ "$_rg_code" = "200" ] && [ -s "$_rg_file" ]; then
         return 0
     fi

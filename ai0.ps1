@@ -68,7 +68,7 @@ function Get-RelayHttpBase([string]$U) {
 
 function Test-Ai0Creds([string]$S, [string]$K) {
     if ([string]::IsNullOrWhiteSpace($S) -or [string]::IsNullOrWhiteSpace($K)) { return $false }
-    return ($S -match '^[0-9a-fA-F]{16,64}$') -and ($K -match '^[0-9a-fA-F]{32,128}$')
+    return ($S -cmatch '^[0-9a-fA-F]{16,64}$') -and ($K -cmatch '^[0-9a-fA-F]{32,128}$')
 }
 
 $suppliedCreds = (-not [string]::IsNullOrWhiteSpace($Sid)) -or (-not [string]::IsNullOrWhiteSpace($Key))
@@ -350,7 +350,7 @@ function Unprotect-Ai0Bytes([string]$ExpectedDir, [int]$ExpectedSeq, [string]$En
     $parts = $clean.Split(':')
     if ($parts.Length -ne 6) { return $null }
     if ($parts[0] -ne "v1" -or $parts[1] -ne $ExpectedDir -or $parts[2] -ne "$ExpectedSeq") { return $null }
-    if ($parts[3] -notmatch '^[0-9a-f]{32}$') { return $null }
+    if ($parts[3] -cnotmatch '^[0-9a-f]{32}$') { return $null }
 
     $signed = "$($parts[0]):$($parts[1]):$($parts[2]):$($parts[3]):$($parts[4])"
     $calcMac = Get-HmacSha256Hex $MacKeyAscii $signed
@@ -408,28 +408,42 @@ function Send-Relay([string]$Channel, [string]$Body, [int]$TimeoutSec = 45) {
 
 function Receive-NtfyRelay([string]$Channel, [int]$TimeoutSec = 55) {
     $t0 = Get-Date
+    $deadline = $t0.AddSeconds($TimeoutSec)
     $base = Get-RelayHttpBase $script:Relay
+    $cts = New-Object System.Threading.CancellationTokenSource([TimeSpan]::FromSeconds($TimeoutSec))
+    $ct = $cts.Token
     $client = New-Object System.Net.Http.HttpClient
-    $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
+    $client.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan
+    $resp = $null
+    $stream = $null
+    $reader = $null
     $txt = $null
     try {
-        $resp = $client.GetAsync("${base}/${Channel}/json?since=all", [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+        $resp = $client.GetAsync("${base}/${Channel}/json?since=all", [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead, $ct).GetAwaiter().GetResult()
         if ($resp.IsSuccessStatusCode) {
             $stream = $resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
             $reader = New-Object System.IO.StreamReader($stream, $Utf8NoBom)
-            try {
-                while ($null -ne ($line = $reader.ReadLine())) {
-                    if ($line -match '"event"\s*:\s*"message"') {
+            $lineTask = $reader.ReadLineAsync()
+            while (-not $ct.IsCancellationRequested) {
+                $remMs = [int](($deadline - (Get-Date)).TotalMilliseconds)
+                if ($remMs -le 0) { break }
+                $waitMs = [Math]::Min(250, $remMs)
+                if ($lineTask.Wait($waitMs, $ct)) {
+                    $line = $lineTask.Result
+                    if ($null -eq $line) { break }
+                    if ($line -cmatch '"event"\s*:\s*"message"') {
                         $obj = $line | ConvertFrom-Json
-                        if ($obj.PSObject.Properties.Match("attachment").Count -gt 0 -and $null -ne $obj.attachment -and $obj.attachment.url) {
+                        if ($obj.PSObject.Properties.Match("attachment").Count -gt 0 -and $null -ne $obj.attachment -and $obj.attachment.PSObject.Properties.Match("url").Count -gt 0 -and $obj.attachment.url) {
                             $attUrl = [string]$obj.attachment.url
                             if ($attUrl.StartsWith("${base}/")) {
                                 $dlClient = New-Object System.Net.Http.HttpClient
-                                $dlClient.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
+                                $dlClient.Timeout = [TimeSpan]::FromSeconds([Math]::Max(5, $TimeoutSec))
                                 try {
-                                    $dlResp = $dlClient.GetAsync($attUrl).GetAwaiter().GetResult()
+                                    $dlResp = $dlClient.GetAsync($attUrl, $ct).GetAwaiter().GetResult()
                                     if ($dlResp.IsSuccessStatusCode) {
-                                        $txt = $dlResp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                                        $dlTask = $dlResp.Content.ReadAsStringAsync()
+                                        $dlTask.Wait($ct)
+                                        $txt = $dlTask.Result
                                     }
                                 } finally {
                                     $dlClient.Dispose()
@@ -440,16 +454,19 @@ function Receive-NtfyRelay([string]$Channel, [int]$TimeoutSec = 55) {
                         }
                         break
                     }
+                    $lineTask = $reader.ReadLineAsync()
                 }
-            } finally {
-                $reader.Dispose()
-                $stream.Dispose()
             }
         }
     } catch {
         $txt = $null
     } finally {
-        $client.Dispose()
+        try { $client.CancelPendingRequests() } catch {}
+        if ($null -ne $resp) { try { $resp.Dispose() } catch {} }
+        if ($null -ne $stream) { try { $stream.Dispose() } catch {} }
+        if ($null -ne $reader) { try { $reader.Dispose() } catch {} }
+        try { $client.Dispose() } catch {}
+        $cts.Dispose()
     }
     if ([string]::IsNullOrEmpty($txt)) {
         $txt = $null
@@ -565,11 +582,11 @@ function Resolve-TargetPath([string]$Cwd, [string]$PathArg) {
 function Request-Approval() {
     if ($script:AutoApprove) { return "allow" }
     $ans = Read-Host "[ai0] Allow? [y]es / [N]o / [a]lways / [q]uit"
-    switch -Regex ($ans) {
-        '^(y|yes)$' { return "allow" }
-        '^(a|always)$' { $script:AutoApprove = $true; return "allow" }
-        '^(q|quit)$' { return "quit" }
-        default { return "deny" }
+    switch -CaseSensitive ($ans.Trim().ToLowerInvariant()) {
+        { $_ -in @("y", "yes") }    { return "allow" }
+        { $_ -in @("a", "always") } { $script:AutoApprove = $true; return "allow" }
+        { $_ -in @("q", "quit") }   { return "quit" }
+        default                     { return "deny" }
     }
 }
 

@@ -373,11 +373,12 @@ relay_post_file() {
     AI0_CURL_PID=$!
     set +e
     wait "$AI0_CURL_PID" 2>/dev/null
+    _rp_rc=$?
     set -e
     AI0_CURL_PID=""
     _rp_code="$(cat "$_rp_cf" 2>/dev/null || echo "000")"
     rm -f "$_rp_cf"
-    if [ "$_rp_code" = "200" ] || [ "$_rp_code" = "201" ] || [ "$_rp_code" = "204" ]; then
+    if [ "$_rp_rc" -eq 0 ] && { [ "$_rp_code" = "200" ] || [ "$_rp_code" = "201" ] || [ "$_rp_code" = "204" ]; }; then
         return 0
     fi
     if [ "$AI0_CLOSING" -eq 0 ] && [ $(( $(date +%s) - _rp_t0 )) -lt 2 ]; then
@@ -468,11 +469,12 @@ relay_get_file() {
     AI0_CURL_PID=$!
     set +e
     wait "$AI0_CURL_PID" 2>/dev/null
+    _rg_rc=$?
     set -e
     AI0_CURL_PID=""
     _rg_code="$(cat "$_rg_cf" 2>/dev/null || echo "000")"
     rm -f "$_rg_cf"
-    if [ "$_rg_code" = "200" ] && [ -s "$_rg_file" ]; then
+    if [ "$_rg_rc" -eq 0 ] && [ "$_rg_code" = "200" ] && [ -s "$_rg_file" ]; then
         return 0
     fi
     if [ "$AI0_CLOSING" -eq 0 ] && [ $(( $(date +%s) - _rg_t0 )) -lt 2 ]; then

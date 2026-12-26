@@ -107,15 +107,19 @@ You can also stop it locally on the remote PC anytime with `kill <PID>` (Linux/m
 <details>
 <summary><strong>Manual CLI &amp; Testing</strong></summary>
 
-Under the hood, the skill uses `skills/ai0/scripts/ai0-agent.sh`:
+Under the hood, the skill uses `skills/ai0/scripts/ai0-agent.sh` (Linux/macOS/Git Bash) or `skills/ai0/scripts/ai0-agent.ps1` (native Windows PowerShell):
 
 ```sh
+# Linux / macOS / Git Bash
 sh skills/ai0/scripts/ai0-agent.sh init  --repo erayarslan/ai0
 sh skills/ai0/scripts/ai0-agent.sh wait  <STATE_FILE> 300
 sh skills/ai0/scripts/ai0-agent.sh exec  <STATE_FILE> "uname -a" 60
 sh skills/ai0/scripts/ai0-agent.sh push  <STATE_FILE> ./local.bin /tmp/remote.bin
 sh skills/ai0/scripts/ai0-agent.sh pull  <STATE_FILE> /tmp/remote.bin ./downloaded.bin
 sh skills/ai0/scripts/ai0-agent.sh close <STATE_FILE>
+
+# Native Windows PowerShell (same subcommands & flags)
+powershell -NoProfile -ExecutionPolicy Bypass -File skills/ai0/scripts/ai0-agent.ps1 init --repo erayarslan/ai0
 ```
 
 Run the live end-to-end test suite:
