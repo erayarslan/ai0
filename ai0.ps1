@@ -188,7 +188,9 @@ if ((-not $Fg) -and (-not $BgChild)) {
             $envList.Add("AI0_SID=$Sid")
             $envList.Add("AI0_KEY=$Key")
             $envList.Add("AI0_RELAY=$Relay")
-            $envList.Add("AI0_FALLBACK=$Fallback")
+            if (-not [string]::IsNullOrEmpty($Fallback)) {
+                $envList.Add("AI0_FALLBACK=$Fallback")
+            }
             $envList.Add("AI0_AUTO=1")
 
             $startup = New-CimInstance -ClassName Win32_ProcessStartup -Property @{
@@ -219,7 +221,9 @@ if ((-not $Fg) -and (-not $BgChild)) {
         $psi.EnvironmentVariables["AI0_SID"] = $Sid
         $psi.EnvironmentVariables["AI0_KEY"] = $Key
         $psi.EnvironmentVariables["AI0_RELAY"] = $Relay
-        $psi.EnvironmentVariables["AI0_FALLBACK"] = $Fallback
+        if (-not [string]::IsNullOrEmpty($Fallback)) {
+            $psi.EnvironmentVariables["AI0_FALLBACK"] = $Fallback
+        }
         $psi.EnvironmentVariables["AI0_AUTO"] = "1"
         $p = [System.Diagnostics.Process]::Start($psi)
         $bgPid = [int]$p.Id
@@ -306,8 +310,8 @@ $EncKeyHex = Get-Sha256Hex "ai0-enc:${Key}"
 $EncKeyBytes = Convert-HexToBytes $EncKeyHex
 $MacKeyAscii = Get-Sha256Hex "ai0-mac:${Key}"
 
-# Immediately scrub credentials from process env so child commands never inherit them
-Remove-Item Env:AI0_SID, Env:AI0_KEY -ErrorAction SilentlyContinue
+# Immediately scrub all AI0_* env vars from process env so child commands never inherit them
+Remove-Item Env:AI0_SID, Env:AI0_KEY, Env:AI0_RELAY, Env:AI0_FALLBACK, Env:AI0_AUTO, Env:AI0_BG, Env:AI0_KEEP_OPEN -ErrorAction SilentlyContinue
 
 function Protect-Ai0Bytes([string]$Direction, [int]$Seq, [byte[]]$PlainBytes) {
     $iv = New-Object byte[] 16
