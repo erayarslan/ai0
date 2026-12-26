@@ -119,7 +119,14 @@ AI0_PIDFILE=""
 AI0_SEQ=0
 AI0_CHUNK=0
 AI0_CLOSED=0
+AI0_IN_CMD=0
+AI0_CLOSING=0
 AI0_CHILD_PID=""
+AI0_CURL_PID=""
+
+AI0_TMPBASE="${TMPDIR:-/tmp}"
+AI0_TMPBASE="${AI0_TMPBASE%/}"
+[ -n "$AI0_TMPBASE" ] || AI0_TMPBASE="/tmp"
 
 sha256_str() {
     printf '%s' "$1" | openssl dgst -sha256 | awk '{print $NF}'
@@ -139,6 +146,8 @@ file_size() {
 
 resolve_path() {
     case "$1" in
+        "~") printf '%s' "${HOME:-$AI0_CWD}" ;;
+        "~/"*) printf '%s/%s' "${HOME:-$AI0_CWD}" "${1#~/}" ;;
         /*) printf '%s' "$1" ;;
         *) printf '%s/%s' "$AI0_CWD" "$1" ;;
     esac
@@ -213,6 +222,15 @@ ai0_open_file() {
     return 0
 }
 
+interruptible_sleep() {
+    sleep "$1" &
+    AI0_CURL_PID=$!
+    set +e
+    wait "$AI0_CURL_PID" 2>/dev/null
+    set -e
+    AI0_CURL_PID=""
+}
+
 relay_post_file() {
     _rp_ch="$1"
     _rp_file="$2"
@@ -221,13 +239,29 @@ relay_post_file() {
     case "$AI0_RELAY" in
         https://*) _rp_proto="--proto =https --tlsv1.2" ;;
     esac
+    _rp_t0="$(date +%s)"
+    _rp_cf="${AI0_TMP}/rp_code"
+    : > "$_rp_cf"
     # shellcheck disable=SC2086
-    _rp_code="$(curl -sS $_rp_proto --max-time "$_rp_timeout" -X POST \
+    curl -sS $_rp_proto --max-time "$_rp_timeout" -X POST \
         -H "Content-Type: text/plain" \
         --data-binary "@${_rp_file}" \
         -o /dev/null -w '%{http_code}' \
-        "${AI0_RELAY}/${_rp_ch}" 2>/dev/null || echo "000")"
-    [ "$_rp_code" = "200" ] || [ "$_rp_code" = "201" ] || [ "$_rp_code" = "204" ]
+        "${AI0_RELAY}/${_rp_ch}" > "$_rp_cf" 2>/dev/null &
+    AI0_CURL_PID=$!
+    set +e
+    wait "$AI0_CURL_PID" 2>/dev/null
+    set -e
+    AI0_CURL_PID=""
+    _rp_code="$(cat "$_rp_cf" 2>/dev/null || echo "000")"
+    rm -f "$_rp_cf"
+    if [ "$_rp_code" = "200" ] || [ "$_rp_code" = "201" ] || [ "$_rp_code" = "204" ]; then
+        return 0
+    fi
+    if [ "$AI0_CLOSING" -eq 0 ] && [ $(( $(date +%s) - _rp_t0 )) -lt 2 ]; then
+        interruptible_sleep 2
+    fi
+    return 1
 }
 
 relay_get_file() {
@@ -238,12 +272,28 @@ relay_get_file() {
     case "$AI0_RELAY" in
         https://*) _rg_proto="--proto =https --tlsv1.2" ;;
     esac
+    _rg_t0="$(date +%s)"
+    _rg_cf="${AI0_TMP}/rg_code"
     : > "$_rg_file"
+    : > "$_rg_cf"
     # shellcheck disable=SC2086
-    _rg_code="$(curl -sS $_rg_proto --max-time "$_rg_timeout" \
+    curl -sS $_rg_proto --max-time "$_rg_timeout" \
         -o "$_rg_file" -w '%{http_code}' \
-        "${AI0_RELAY}/${_rg_ch}" 2>/dev/null || echo "000")"
-    [ "$_rg_code" = "200" ] && [ -s "$_rg_file" ]
+        "${AI0_RELAY}/${_rg_ch}" > "$_rg_cf" 2>/dev/null &
+    AI0_CURL_PID=$!
+    set +e
+    wait "$AI0_CURL_PID" 2>/dev/null
+    set -e
+    AI0_CURL_PID=""
+    _rg_code="$(cat "$_rg_cf" 2>/dev/null || echo "000")"
+    rm -f "$_rg_cf"
+    if [ "$_rg_code" = "200" ] && [ -s "$_rg_file" ]; then
+        return 0
+    fi
+    if [ "$AI0_CLOSING" -eq 0 ] && [ $(( $(date +%s) - _rg_t0 )) -lt 2 ]; then
+        interruptible_sleep 2
+    fi
+    return 1
 }
 
 send_frame() {
@@ -313,11 +363,18 @@ prompt_approval() {
 
 cleanup() {
     _rc=$?
+    trap - INT TERM EXIT
+    AI0_CLOSING=1
+    if [ -n "$AI0_CURL_PID" ]; then
+        kill "$AI0_CURL_PID" 2>/dev/null || true
+        wait "$AI0_CURL_PID" 2>/dev/null || true
+        AI0_CURL_PID=""
+    fi
     if [ -n "$AI0_CHILD_PID" ]; then
         kill_child_tree "$AI0_CHILD_PID"
         AI0_CHILD_PID=""
     fi
-    if [ "$AI0_CLOSED" -eq 0 ] && [ "$AI0_SEQ" -gt 0 ]; then
+    if [ "$AI0_CLOSED" -eq 0 ] && [ "$AI0_IN_CMD" -eq 1 ] && [ "$AI0_SEQ" -gt 0 ]; then
         _bye_pt="${AI0_TMP}/bye_pt"
         printf 'TYPE=END\nEXIT=130\nTIMED_OUT=0\nCWD=%s\n---\n[ai0] disconnected by target user\n' "$AI0_CWD" > "$_bye_pt"
         send_frame "$AI0_SEQ" "$AI0_CHUNK" "$_bye_pt" 1 3 || true
@@ -328,7 +385,7 @@ cleanup() {
 }
 
 ai0_run() {
-    AI0_TMP="$(mktemp -d "${TMPDIR:-/tmp}/ai0.XXXXXX")"
+    AI0_TMP="$(mktemp -d "${AI0_TMPBASE}/ai0.XXXXXX")"
     chmod 700 "$AI0_TMP"
     trap cleanup INT TERM EXIT
 
@@ -416,6 +473,7 @@ while :; do
         exit 0
     fi
 
+    AI0_IN_CMD=0
     AI0_CHUNK=0
     _cmd_ch="$(channel_id "cmd" "$AI0_SEQ")"
     _cmd_env="${AI0_TMP}/cmd_env"
@@ -431,6 +489,7 @@ while :; do
     fi
 
     _idle_start="$(date +%s)"
+    AI0_IN_CMD=1
 
     # Parse optional structured header before first '---' line
     _action="EXEC"
@@ -506,7 +565,7 @@ while :; do
         _got_file=0
         _ptries=0
         while [ "$_ptries" -lt 4 ]; do
-            if relay_get_file "$_fch" "$_fenv" 55; then
+            if relay_get_file "$_fch" "$_fenv" "$_cmd_timeout"; then
                 if ai0_open_file "$_fdir" 0 "$_fenv" "$_fraw"; then
                     _got_file=1
                     break
@@ -537,6 +596,7 @@ while :; do
         fi
         rm -f "$_fenv" "$_fraw"
         send_frame "$AI0_SEQ" "$AI0_CHUNK" "$_end_pt" 6 45 || true
+        AI0_IN_CMD=0
         AI0_SEQ=$((AI0_SEQ + 1))
         continue
     fi
@@ -582,7 +642,7 @@ while :; do
             ai0_seal_file "$_fdir" 0 "$_src" "$_fenv"
             _st=0
             while [ "$_st" -lt 6 ]; do
-                if relay_post_file "$_fch" "$_fenv" 120; then
+                if relay_post_file "$_fch" "$_fenv" "$_cmd_timeout"; then
                     echo "[ai0] Sent ${_src} (${_src_bytes} bytes, sha256=${_src_sha})"
                     break
                 fi
@@ -590,6 +650,7 @@ while :; do
             done
             rm -f "$_fenv"
         fi
+        AI0_IN_CMD=0
         AI0_SEQ=$((AI0_SEQ + 1))
         continue
     fi
@@ -734,6 +795,7 @@ while :; do
         echo "[ai0] WARNING: failed to deliver final result for seq #${AI0_SEQ}" >&2
     fi
 
+    AI0_IN_CMD=0
     AI0_SEQ=$((AI0_SEQ + 1))
 done
 }
@@ -741,7 +803,7 @@ done
 # --- Entrypoint: detach cleanly in background by default, or run in foreground with --fg ---
 if [ "$AI0_BG" = "1" ]; then
     _short="$(printf '%s' "$AI0_SID" | cut -c1-8)"
-    _base="${TMPDIR:-/tmp}/ai0-${_short}"
+    _base="${AI0_TMPBASE}/ai0-${_short}"
     AI0_LOGFILE="${_base}.log"
     AI0_PIDFILE="${_base}.pid"
     umask 077

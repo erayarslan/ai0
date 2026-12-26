@@ -231,4 +231,68 @@ fi
 rm -f "$BG_LOGFILE"
 echo "   OK Background runner exited cleanly and removed PID file"
 
+echo "=== 5. Instant SIGTERM kill (<3s while curl polls) & offline backoff check ==="
+K_SID="$(openssl rand -hex 16)"
+K_KEY="$(openssl rand -hex 32)"
+K_SHORT="$(printf '%s' "$K_SID" | cut -c1-8)"
+K_PIDFILE="${TMPDIR:-/tmp}"
+K_PIDFILE="${K_PIDFILE%/}/ai0-${K_SHORT}.pid"
+K_LOGFILE="${TMPDIR:-/tmp}"
+K_LOGFILE="${K_LOGFILE%/}/ai0-${K_SHORT}.log"
+
+# Launch background runner pointing at dead local relay (tests fast-error backoff AND instant SIGTERM)
+sh "$TARGET" "$K_SID" "$K_KEY" --relay http://127.0.0.1:1 >/dev/null
+sleep 1
+[ -f "$K_PIDFILE" ] || fail "missing kill-test pidfile"
+K_PID="$(cat "$K_PIDFILE")"
+kill -0 "$K_PID" 2>/dev/null || fail "kill-test process not running"
+
+# Verify backoff prevented tight spin loop (<3 handshake retry lines in 1s)
+RETRY_LINES="$(grep -c "Handshake retry" "$K_LOGFILE" 2>/dev/null || true)"
+RETRY_LINES="${RETRY_LINES:-0}"
+[ "$RETRY_LINES" -le 2 ] || fail "fast-error backoff failed: got $RETRY_LINES retries in 1s"
+
+T0="$(date +%s)"
+kill -TERM "$K_PID"
+for _i in 1 2 3 4 5 6 7 8 9 10; do
+  kill -0 "$K_PID" 2>/dev/null || break
+  sleep 0.3
+done
+T1="$(date +%s)"
+if kill -0 "$K_PID" 2>/dev/null; then
+  kill -9 "$K_PID" 2>/dev/null || true
+  fail "SIGTERM hung on background runner PID=$K_PID"
+fi
+[ $((T1 - T0)) -le 3 ] || fail "SIGTERM took too long: $((T1 - T0))s"
+[ ! -f "$K_PIDFILE" ] || fail "pidfile not removed after SIGTERM"
+rm -f "$K_LOGFILE"
+echo "   OK Fast-error backoff ($RETRY_LINES retries/1s) & SIGTERM during backoff exited in $((T1 - T0))s"
+
+# Also verify instant SIGTERM while actively blocked in a 45s live HTTPS curl poll on ppng.io
+L_SID="$(openssl rand -hex 16)"
+L_KEY="$(openssl rand -hex 32)"
+L_SHORT="$(printf '%s' "$L_SID" | cut -c1-8)"
+L_PIDFILE="${TMPDIR:-/tmp}"
+L_PIDFILE="${L_PIDFILE%/}/ai0-${L_SHORT}.pid"
+L_LOGFILE="${TMPDIR:-/tmp}"
+L_LOGFILE="${L_LOGFILE%/}/ai0-${L_SHORT}.log"
+sh "$TARGET" "$L_SID" "$L_KEY" >/dev/null
+sleep 1
+L_PID="$(cat "$L_PIDFILE")"
+T0="$(date +%s)"
+kill -TERM "$L_PID"
+for _i in 1 2 3 4 5 6 7 8 9 10; do
+  kill -0 "$L_PID" 2>/dev/null || break
+  sleep 0.3
+done
+T1="$(date +%s)"
+if kill -0 "$L_PID" 2>/dev/null; then
+  kill -9 "$L_PID" 2>/dev/null || true
+  fail "SIGTERM hung while blocked on live ppng.io curl PID=$L_PID"
+fi
+[ $((T1 - T0)) -le 3 ] || fail "SIGTERM on live curl took too long: $((T1 - T0))s"
+[ ! -f "$L_PIDFILE" ] || fail "pidfile not removed after live-curl SIGTERM"
+rm -f "$L_LOGFILE"
+echo "   OK Instant SIGTERM while blocked on live HTTPS curl exited in $((T1 - T0))s with clean teardown"
+
 echo "ALL AI0 STREAMING + PUSH/PULL + BACKGROUND E2E TESTS PASSED."

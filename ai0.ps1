@@ -275,33 +275,45 @@ function Unprotect-Ai0Message([string]$ExpectedDir, [int]$ExpectedSeq, [string]$
 }
 
 function Send-Relay([string]$Channel, [string]$Body, [int]$TimeoutSec = 45) {
+    $t0 = Get-Date
     $client = New-Object System.Net.Http.HttpClient
     $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
+    $ok = $false
     try {
         $content = New-Object System.Net.Http.StringContent($Body, $Utf8NoBom, "text/plain")
         $resp = $client.PostAsync("${Relay}/${Channel}", $content).GetAwaiter().GetResult()
-        return $resp.IsSuccessStatusCode
+        $ok = $resp.IsSuccessStatusCode
     } catch {
-        return $false
+        $ok = $false
     } finally {
         $client.Dispose()
     }
+    if (-not $ok -and (((Get-Date) - $t0).TotalSeconds -lt 2)) {
+        Start-Sleep -Seconds 2
+    }
+    return $ok
 }
 
 function Receive-Relay([string]$Channel, [int]$TimeoutSec = 55) {
+    $t0 = Get-Date
     $client = New-Object System.Net.Http.HttpClient
     $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
+    $txt = $null
     try {
         $resp = $client.GetAsync("${Relay}/${Channel}").GetAwaiter().GetResult()
-        if (-not $resp.IsSuccessStatusCode) { return $null }
-        $txt = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-        if ([string]::IsNullOrEmpty($txt)) { return $null }
-        return $txt
+        if ($resp.IsSuccessStatusCode) {
+            $body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+            if (-not [string]::IsNullOrEmpty($body)) { $txt = $body }
+        }
     } catch {
-        return $null
+        $txt = $null
     } finally {
         $client.Dispose()
     }
+    if ($null -eq $txt -and (((Get-Date) - $t0).TotalSeconds -lt 2)) {
+        Start-Sleep -Seconds 2
+    }
+    return $txt
 }
 
 function Send-FrameBytes([int]$Seq, [int]$ChunkIdx, [byte[]]$PlainBytes, [int]$MaxTries = 6, [int]$TimeoutSec = 45) {
@@ -371,6 +383,11 @@ function Stop-ProcessTree([System.Diagnostics.Process]$Proc) {
 }
 
 function Resolve-TargetPath([string]$Cwd, [string]$PathArg) {
+    $homeDir = [System.Environment]::GetFolderPath("UserProfile")
+    if ($PathArg -eq "~") { return $homeDir }
+    if ($PathArg.StartsWith("~/") -or $PathArg.StartsWith("~\")) {
+        return [System.IO.Path]::GetFullPath((Join-Path $homeDir $PathArg.Substring(2)))
+    }
     if ([System.IO.Path]::IsPathRooted($PathArg)) { return $PathArg }
     return [System.IO.Path]::GetFullPath((Join-Path $Cwd $PathArg))
 }
@@ -520,7 +537,7 @@ try {
             $fch = Get-ChannelId $fdir 0
             $fbytes = $null
             for ($pt = 1; $pt -le 4; $pt++) {
-                $fenv = Receive-Relay $fch 55
+                $fenv = Receive-Relay $fch $cmdTimeout
                 if ($null -ne $fenv) {
                     $fbytes = Unprotect-Ai0Bytes $fdir 0 $fenv
                     if ($null -ne $fbytes) { break }
@@ -577,7 +594,7 @@ try {
                 $fch = Get-ChannelId $fdir 0
                 $fenv = Protect-Ai0Bytes $fdir 0 $srcBytes
                 for ($st = 1; $st -le 6; $st++) {
-                    if (Send-Relay $fch $fenv 120) {
+                    if (Send-Relay $fch $fenv $cmdTimeout) {
                         Write-Host "[ai0] Sent ${src} ($($srcBytes.Length) bytes, sha256=${srcSha})"
                         break
                     }

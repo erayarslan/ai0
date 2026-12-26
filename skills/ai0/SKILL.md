@@ -15,13 +15,14 @@ description: >-
 ## Helper Script
 
 All protocol and crypto details are encapsulated in [scripts/ai0-agent.sh](./scripts/ai0-agent.sh) (requires only `sh`, `curl`, and `openssl`).
+Always resolve `<skill-dir>/scripts/ai0-agent.sh` relative to the directory containing this `SKILL.md` file (not the user's current project directory).
 
 ## Workflow
 
 ### 1. Start a session (`init`)
 
 ```sh
-sh ./scripts/ai0-agent.sh init --repo erayarslan/ai0
+sh <skill-dir>/scripts/ai0-agent.sh init --repo erayarslan/ai0
 ```
 
 *(Pass `--relay https://...` if the user wants a self-hosted Piping Server instead of the default `https://ppng.io`.)*
@@ -44,7 +45,7 @@ Start `wait` (Step 2) in the background or right after sending the commands so t
 ### 2. Wait for the target PC to connect (`wait`)
 
 ```sh
-sh ./scripts/ai0-agent.sh wait <STATE_FILE> 300
+sh <skill-dir>/scripts/ai0-agent.sh wait <STATE_FILE> 300
 ```
 
 Prints `CONNECTED=1`, `PROTO`, `FEATURES`, `OS`, `ARCH`, `HOST`, `USER`, `CWD`, `SHELL`, and `MODE` (`background`, `auto`, or `approval`). By default, target runners detach into an ephemeral background process with auto-approve enabled, keeping running if the user closes their terminal and exiting cleanly on `close`, idle timeout, `kill`, or reboot (`--fg` / `-Fg` runs in the foreground with auto-approve; `--prompt` / `-Prompt` enables interactive per-command approval).
@@ -52,7 +53,7 @@ Prints `CONNECTED=1`, `PROTO`, `FEATURES`, `OS`, `ARCH`, `HOST`, `USER`, `CWD`, 
 ### 3. Run commands on the target PC (`exec`)
 
 ```sh
-sh ./scripts/ai0-agent.sh exec <STATE_FILE> "<command>" [timeout_sec]
+sh <skill-dir>/scripts/ai0-agent.sh exec <STATE_FILE> "<command>" [timeout_sec]
 ```
 
 - **Live streaming output**: `stdout` + `stderr` stream to the agent as chunks arrive (flush ~1 s or 32 KiB; fast commands arrive in 1 packet), followed by:
@@ -75,10 +76,10 @@ Binary-safe, end-to-end encrypted, SHA-256-verified file transfers (relative rem
 
 ```sh
 # Upload local file -> target PC
-sh ./scripts/ai0-agent.sh push <STATE_FILE> <local_file> <remote_path> [timeout_sec]
+sh <skill-dir>/scripts/ai0-agent.sh push <STATE_FILE> <local_file> <remote_path> [timeout_sec]
 
 # Download target PC file -> local file
-sh ./scripts/ai0-agent.sh pull <STATE_FILE> <remote_path> <local_file> [timeout_sec]
+sh <skill-dir>/scripts/ai0-agent.sh pull <STATE_FILE> <remote_path> <local_file> [timeout_sec]
 ```
 
 ### 5. Close the session (`close`)
@@ -86,7 +87,7 @@ sh ./scripts/ai0-agent.sh pull <STATE_FILE> <remote_path> <local_file> [timeout_
 Always close the session when finished:
 
 ```sh
-sh ./scripts/ai0-agent.sh close <STATE_FILE>
+sh <skill-dir>/scripts/ai0-agent.sh close <STATE_FILE>
 ```
 
 ## Safety Guidelines

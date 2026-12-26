@@ -69,6 +69,10 @@ ai0_open_file() {
         rm -f "$_of_clean"
         return 1
     fi
+    case "$_of_iv" in
+        [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+        *) rm -f "$_of_clean"; return 1 ;;
+    esac
 
     _of_signed="${AI0_TMP}/open_signed"
     awk -F: 'NF==6 { printf "%s:%s:%s:%s:%s", $1, $2, $3, $4, $5 }' "$_of_clean" > "$_of_signed"
@@ -102,13 +106,20 @@ relay_post_file() {
     case "$AI0_RELAY" in
         https://*) _rp_proto="--proto =https --tlsv1.2" ;;
     esac
+    _rp_t0="$(date +%s)"
     # shellcheck disable=SC2086
     _rp_code="$(curl -sS $_rp_proto --max-time "$_rp_timeout" -X POST \
         -H "Content-Type: text/plain" \
         --data-binary "@${_rp_file}" \
         -o /dev/null -w '%{http_code}' \
         "${AI0_RELAY}/${_rp_ch}" 2>/dev/null || echo "000")"
-    [ "$_rp_code" = "200" ] || [ "$_rp_code" = "201" ] || [ "$_rp_code" = "204" ]
+    if [ "$_rp_code" = "200" ] || [ "$_rp_code" = "201" ] || [ "$_rp_code" = "204" ]; then
+        return 0
+    fi
+    if [ $(( $(date +%s) - _rp_t0 )) -lt 2 ]; then
+        sleep 2
+    fi
+    return 1
 }
 
 relay_get_file() {
@@ -119,12 +130,19 @@ relay_get_file() {
     case "$AI0_RELAY" in
         https://*) _rg_proto="--proto =https --tlsv1.2" ;;
     esac
+    _rg_t0="$(date +%s)"
     : > "$_rg_file"
     # shellcheck disable=SC2086
     _rg_code="$(curl -sS $_rg_proto --max-time "$_rg_timeout" \
         -o "$_rg_file" -w '%{http_code}' \
         "${AI0_RELAY}/${_rg_ch}" 2>/dev/null || echo "000")"
-    [ "$_rg_code" = "200" ] && [ -s "$_rg_file" ]
+    if [ "$_rg_code" = "200" ] && [ -s "$_rg_file" ]; then
+        return 0
+    fi
+    if [ $(( $(date +%s) - _rg_t0 )) -lt 2 ]; then
+        sleep 2
+    fi
+    return 1
 }
 
 load_state() {
@@ -218,7 +236,10 @@ recv_out_frame() {
     done
 }
 
-AI0_TMP="$(mktemp -d "${TMPDIR:-/tmp}/ai0-agent.XXXXXX")"
+AI0_TMPBASE="${TMPDIR:-/tmp}"
+AI0_TMPBASE="${AI0_TMPBASE%/}"
+[ -n "$AI0_TMPBASE" ] || AI0_TMPBASE="/tmp"
+AI0_TMP="$(mktemp -d "${AI0_TMPBASE}/ai0-agent.XXXXXX")"
 chmod 700 "$AI0_TMP"
 trap 'rm -rf "$AI0_TMP"' INT TERM EXIT
 
@@ -240,7 +261,7 @@ cmd_init() {
     AI0_SEQ=1
 
     _short="$(printf '%s' "$AI0_SID" | cut -c1-8)"
-    _state="${TMPDIR:-/tmp}/ai0-session-${_short}.env"
+    _state="${AI0_TMPBASE}/ai0-session-${_short}.env"
     save_state "$_state"
 
     _relay_flag=""
@@ -370,7 +391,7 @@ cmd_push() {
     _sha="$(sha256_file "$_local_file")"
 
     _cmd_pt="${AI0_TMP}/push_cmd_pt"
-    printf 'ACTION=PUSH\nPATH=%s\nBYTES=%s\nSHA256=%s\n---\n' "$_remote_path" "$_bytes" "$_sha" > "$_cmd_pt"
+    printf 'ACTION=PUSH\nPATH=%s\nBYTES=%s\nSHA256=%s\nTIMEOUT=%s\n---\n' "$_remote_path" "$_bytes" "$_sha" "$_timeout" > "$_cmd_pt"
     deliver_cmd_and_advance "$_state" "$_cmd_pt"
     _seq="$DELIVERED_SEQ"
 
@@ -435,7 +456,7 @@ cmd_pull() {
     load_state "$_state"
 
     _cmd_pt="${AI0_TMP}/pull_cmd_pt"
-    printf 'ACTION=PULL\nPATH=%s\n---\n' "$_remote_path" > "$_cmd_pt"
+    printf 'ACTION=PULL\nPATH=%s\nTIMEOUT=%s\n---\n' "$_remote_path" "$_timeout" > "$_cmd_pt"
     deliver_cmd_and_advance "$_state" "$_cmd_pt"
     _seq="$DELIVERED_SEQ"
 
@@ -506,9 +527,27 @@ cmd_close() {
     printf 'ACTION=EXEC\nTIMEOUT=5\n---\n__AI0_CLOSE__' > "$_cmd_pt"
     _cmd_env="${AI0_TMP}/close_env"
     ai0_seal_file "cmd" "$AI0_SEQ" "$_cmd_pt" "$_cmd_env"
-    relay_post_file "$(channel_id "cmd" "$AI0_SEQ")" "$_cmd_env" 15 || true
-    rm -f "$_state"
-    echo "CLOSED=1"
+    _ch="$(channel_id "cmd" "$AI0_SEQ")"
+
+    _closed=0
+    _deadline=$(( $(date +%s) + 35 ))
+    while [ "$(date +%s)" -lt "$_deadline" ]; do
+        _rem=$(( _deadline - $(date +%s) ))
+        _step=15
+        [ "$_rem" -lt "$_step" ] && _step="$_rem"
+        [ "$_step" -gt 0 ] || break
+        if relay_post_file "$_ch" "$_cmd_env" "$_step"; then
+            _closed=1
+            break
+        fi
+    done
+    rm -f "$_cmd_env" "$_state"
+    if [ "$_closed" -eq 1 ]; then
+        echo "CLOSED=1"
+    else
+        echo "[ai0-agent] warning: target did not acknowledge close within 35s (already exited or offline)" >&2
+        echo "CLOSED=0"
+    fi
 }
 
 case "${1:-}" in
