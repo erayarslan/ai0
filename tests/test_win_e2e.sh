@@ -46,10 +46,16 @@ cleanup() {
 }
 trap cleanup EXIT
 
-LAUNCH_OUT="$(powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((Get-Content -Raw '$PS1_WIN'))) '$AI0_SID' '$AI0_KEY' -Relay '$AI0_RELAY'" 2>&1 | strip_cr)"
+# Launch with NO secrets on the command line (token passed via stdin, matching hidden prompt path)
+LAUNCH_OUT="$(printf '%s:%s\n' "$AI0_SID" "$AI0_KEY" | powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((Get-Content -Raw '$PS1_WIN'))) -Relay '$AI0_RELAY'" 2>&1 | strip_cr)"
 echo "$LAUNCH_OUT" | sed 's/^/   | /'
 BG_PID="$(printf '%s\n' "$LAUNCH_OUT" | sed -n 's/.*PID=\([0-9][0-9]*\).*/\1/p' | head -n 1)"
 [ -n "$BG_PID" ] || fail "failed to extract Windows background PID"
+WIN_CMDLINE="$(powershell.exe -NoProfile -Command "(Get-CimInstance Win32_Process -Filter 'ProcessId = $BG_PID').CommandLine" 2>/dev/null | strip_cr || true)"
+case "$WIN_CMDLINE" in
+  *"$AI0_SID"*|*"$AI0_KEY"*) fail "secrets leaked in Windows process CommandLine: $WIN_CMDLINE" ;;
+esac
+echo "   OK Windows background PID=$BG_PID has zero secrets in Win32_Process.CommandLine"
 
 WAIT_OUT="$(sh "$AGENT" wait "$STATE_FILE" 60 | strip_cr)"
 echo "$WAIT_OUT" | grep -q "^CONNECTED=1$" || fail "handshake failed: $WAIT_OUT"

@@ -5,8 +5,9 @@
 # binary-safe E2EE push/pull file transfer, persistent CWD, /dev/tty approval, and Ctrl+C teardown.
 #
 # Usage:
-#   sh -c "$(curl -fsSL https://raw.githubusercontent.com/erayarslan/ai0/main/ai0.sh)" _ <SID> <KEY> [--fg] [--prompt] [--relay URL]
-#   AI0_SID=<SID> AI0_KEY=<KEY> sh ai0.sh [--fg] [--prompt] [--relay URL]
+#   curl -fsSL https://raw.githubusercontent.com/erayarslan/ai0/main/ai0.sh | sh
+#   sh ai0.sh [--fg] [--prompt] [--relay URL]                # prompts for <SID>:<KEY> (hidden, no shell history)
+#   sh ai0.sh <SID>:<KEY> [--fg] [--prompt] [--relay URL]    # or <SID> <KEY> / AI0_SID + AI0_KEY env vars
 
 set -eu
 
@@ -25,8 +26,12 @@ usage() {
 ai0 — attach an AI agent to this shell over an E2EE HTTPS rendezvous relay
 
 Usage:
-  sh ai0.sh <SID> <KEY> [--bg|--fg] [--auto|--prompt] [--relay URL]
-  AI0_SID=<SID> AI0_KEY=<KEY> sh ai0.sh [--bg|--fg] [--auto|--prompt] [--relay URL]
+  curl -fsSL https://raw.githubusercontent.com/erayarslan/ai0/main/ai0.sh | sh
+  sh ai0.sh [--bg|--fg] [--auto|--prompt] [--relay URL]
+  sh ai0.sh <SID>:<KEY> [--bg|--fg] [--auto|--prompt] [--relay URL]
+
+If credentials are omitted, ai0 reads <SID>:<KEY> from a hidden /dev/tty prompt
+so secrets never land in shell history or process arguments (ps aux).
 
 Options:
   --bg           Run detached in background with auto-approve (default; survives terminal close, not reboot)
@@ -87,8 +92,51 @@ done
 
 AI0_RELAY="${AI0_RELAY%/}"
 
+# Support single combined <SID>:<KEY> token argument
+if [ -n "$AI0_SID" ] && [ -z "$AI0_KEY" ]; then
+    case "$AI0_SID" in
+        *:*)
+            _tok="$AI0_SID"
+            AI0_SID="${_tok%%:*}"
+            AI0_KEY="${_tok#*:}"
+            unset _tok
+            ;;
+    esac
+fi
+
+# Prompt on /dev/tty with echo disabled if credentials were not passed (avoids shell history & ps aux leaks)
 if [ -z "$AI0_SID" ] || [ -z "$AI0_KEY" ]; then
-    echo "[ai0] error: SID and KEY are required" >&2
+    _tok=""
+    if [ -r /dev/tty ]; then
+        _stty_saved="$(stty -g < /dev/tty 2>/dev/null || true)"
+        trap 'if [ -n "$_stty_saved" ]; then stty "$_stty_saved" < /dev/tty 2>/dev/null || true; else stty echo < /dev/tty 2>/dev/null || true; fi; printf "\n" > /dev/tty; exit 130' INT TERM
+        stty -echo < /dev/tty 2>/dev/null || true
+        printf '[ai0] Paste session token (hidden): ' > /dev/tty
+        IFS= read -r _tok < /dev/tty || _tok=""
+        if [ -n "$_stty_saved" ]; then
+            stty "$_stty_saved" < /dev/tty 2>/dev/null || true
+        else
+            stty echo < /dev/tty 2>/dev/null || true
+        fi
+        trap - INT TERM
+        printf '\n' > /dev/tty
+    fi
+    _tok="$(printf '%s' "$_tok" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+    case "$_tok" in
+        *:*)
+            AI0_SID="${_tok%%:*}"
+            AI0_KEY="${_tok#*:}"
+            ;;
+        *" "*)
+            AI0_SID="$(printf '%s' "$_tok" | awk '{print $1}')"
+            AI0_KEY="$(printf '%s' "$_tok" | awk '{print $2}')"
+            ;;
+    esac
+    unset _tok
+fi
+
+if [ -z "$AI0_SID" ] || [ -z "$AI0_KEY" ]; then
+    echo "[ai0] error: session token (<SID>:<KEY>) is required" >&2
     usage
     exit 2
 fi

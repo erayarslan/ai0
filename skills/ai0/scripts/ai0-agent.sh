@@ -264,23 +264,27 @@ cmd_init() {
     _state="${AI0_TMPBASE}/ai0-session-${_short}.env"
     save_state "$_state"
 
-    _relay_flag=""
-    _ps_relay_flag=""
+    _sh_cmd="curl -fsSL https://raw.githubusercontent.com/${_repo}/${_ref}/ai0.sh | sh"
+    _ps_cmd="& ([scriptblock]::Create((irm https://raw.githubusercontent.com/${_repo}/${_ref}/ai0.ps1)))"
     if [ "$AI0_RELAY" != "https://ppng.io" ]; then
-        _relay_flag=" --relay ${AI0_RELAY}"
-        _ps_relay_flag=" -Relay ${AI0_RELAY}"
+        _sh_cmd="${_sh_cmd} -s -- --relay ${AI0_RELAY}"
+        _ps_cmd="${_ps_cmd} -Relay ${AI0_RELAY}"
     fi
 
     cat <<EOF
 STATE_FILE=${_state}
 RELAY=${AI0_RELAY}
 SID=${AI0_SID}
+TOKEN=${AI0_SID}:${AI0_KEY}
 
-# Target PC one-liner (Linux / macOS):
-sh -c "\$(curl -fsSL https://raw.githubusercontent.com/${_repo}/${_ref}/ai0.sh)" _ ${AI0_SID} ${AI0_KEY}${_relay_flag}
+# Target PC command (Linux / macOS — prompts for hidden token, zero shell history / ps leak):
+${_sh_cmd}
 
-# Target PC one-liner (Windows PowerShell):
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/${_repo}/${_ref}/ai0.ps1))) ${AI0_SID} ${AI0_KEY}${_ps_relay_flag}
+# Target PC command (Windows PowerShell — prompts for hidden token, zero history / argv leak):
+${_ps_cmd}
+
+# Session token (paste at the hidden prompt):
+${AI0_SID}:${AI0_KEY}
 EOF
 }
 

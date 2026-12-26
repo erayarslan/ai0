@@ -27,18 +27,22 @@ sh <skill-dir>/scripts/ai0-agent.sh init --repo erayarslan/ai0
 
 *(Pass `--relay https://...` if the user wants a self-hosted Piping Server instead of the default `https://ppng.io`.)*
 
-**Always reply to the user with BOTH ready-to-copy connection commands in separate fenced code blocks** (one for **Linux / macOS** and one for **Windows PowerShell**) so the user can copy whichever OS matches their target machine in one click:
+**Always reply to the user with BOTH ready-to-copy connection commands AND the session token in separate fenced code blocks** (one for **Linux / macOS**, one for **Windows PowerShell**, and the **Session token** to paste at the hidden prompt so credentials never enter shell history or `ps aux`):
 
 - **Linux / macOS**:
   ```sh
-  sh -c "$(curl -fsSL https://raw.githubusercontent.com/erayarslan/ai0/main/ai0.sh)" _ <SID> <KEY>
+  curl -fsSL https://raw.githubusercontent.com/erayarslan/ai0/main/ai0.sh | sh
   ```
 - **Windows (PowerShell)**:
   ```powershell
-  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/erayarslan/ai0/main/ai0.ps1))) <SID> <KEY>
+  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/erayarslan/ai0/main/ai0.ps1)))
+  ```
+- **Session token** *(paste when prompted — input is hidden)*:
+  ```text
+  <SID>:<KEY>
   ```
 
-*(Replace `<SID>` and `<KEY>` with the exact values printed by `init`, including any `--relay` / `-Relay` flag if a custom relay was used. Do **not** log or commit the `0600` state file.)*
+*(Include any `--relay` / `-Relay` flag printed by `init` if a custom relay was used, and replace `<SID>:<KEY>` with the exact `TOKEN` printed by `init`. Do **not** log or commit the `0600` state file.)*
 
 Start `wait` (Step 2) in the background or right after sending the commands so the encrypted handshake completes as soon as the user pastes the one-liner on the target PC.
 

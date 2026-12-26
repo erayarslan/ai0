@@ -168,7 +168,7 @@ TARGET_PID=""
 grep -q "Session closed cleanly by agent." "$TARGET_LOG" || fail "target did not close cleanly: $(cat "$TARGET_LOG")"
 echo "   OK Session closed cleanly by agent"
 
-echo "=== 4. Live background mode (in-memory sh -c + real PTY close / SIGHUP survival) ==="
+echo "=== 4. Live background mode (piped curl|sh + hidden /dev/tty token + zero ps leak + SIGHUP survival) ==="
 BG_INIT="$(sh "$AGENT" init --repo erayarslan/ai0)"
 BG_STATE="$(printf '%s\n' "$BG_INIT" | awk -F= '/^STATE_FILE=/{print $2}')"
 [ -r "$BG_STATE" ] || fail "missing bg state file"
@@ -180,41 +180,64 @@ TMP_BASE="${TMP_BASE%/}"
 BG_PIDFILE="${TMP_BASE}/ai0-${BG_SHORT}.pid"
 BG_LOGFILE="${TMP_BASE}/ai0-${BG_SHORT}.log"
 
-# Launch `sh -c "$(cat ai0.sh)" _ <SID> <KEY>` inside a real PTY, wait for parent exit,
+# Launch `cat ai0.sh | sh -s -- --relay ...` inside a real PTY, feed <SID>:<KEY>
+# to the hidden /dev/tty prompt (asserting stty -echo hid it), wait for parent exit,
 # then IMMEDIATELY close the PTY master FD (delivering SIGHUP to the session).
 python3 - "$TARGET" "$AI0_SID" "$AI0_KEY" "$AI0_RELAY" <<'PY'
 import os, pty, select, sys, time
 
 script_path, sid, key, relay = sys.argv[1:5]
-script = open(script_path, "r").read()
 pid, master_fd = pty.fork()
 if pid == 0:
-    os.execvp("sh", ["sh", "-c", script, "_", sid, key, "--relay", relay])
+    os.execvp("sh", ["sh", "-c", f'cat "{script_path}" | sh -s -- --relay "{relay}"'])
 out = bytearray()
-while True:
-    r, _, _ = select.select([master_fd], [], [], 2.0)
+sent_tok = False
+deadline = time.time() + 15.0
+while time.time() < deadline:
+    r, _, _ = select.select([master_fd], [], [], 0.2)
     if r:
         try:
             chunk = os.read(master_fd, 4096)
             if not chunk:
                 break
             out.extend(chunk)
+            if (not sent_tok) and (b"Paste session token" in out):
+                os.write(master_fd, f"{sid}:{key}\n".encode())
+                sent_tok = True
         except OSError:
             break
     wpid, _ = os.waitpid(pid, os.WNOHANG)
     if wpid == pid:
+        while True:
+            r2, _, _ = select.select([master_fd], [], [], 0.1)
+            if not r2:
+                break
+            try:
+                chunk = os.read(master_fd, 4096)
+                if not chunk:
+                    break
+                out.extend(chunk)
+            except OSError:
+                break
         break
 os.close(master_fd)  # Simulates closing the terminal window (SIGHUP!)
 txt = out.decode(errors="replace")
+assert sent_tok, f"did not see hidden token prompt: {txt!r}"
+assert key not in txt, f"SECRET KEY ECHOED TO PTY! {txt!r}"
+assert sid not in txt, f"SESSION ID ECHOED TO PTY! {txt!r}"
 assert "Running in background" in txt, f"unexpected launch output: {txt!r}"
-print("   OK PTY launched & closed cleanly:", txt.splitlines()[0].strip())
+print("   OK Piped sh hidden /dev/tty token prompt (zero echo) + PTY closed cleanly")
 PY
 
 sleep 1
 [ -f "$BG_PIDFILE" ] || fail "missing bg pidfile $BG_PIDFILE"
 BG_PID="$(cat "$BG_PIDFILE")"
 kill -0 "$BG_PID" 2>/dev/null || fail "background runner died after PTY close! log: $(cat "$BG_LOGFILE" 2>/dev/null || true)"
-echo "   OK Background runner PID=$BG_PID survived terminal close (SIGHUP)"
+PS_ARGS="$(ps -p "$BG_PID" -o args= 2>/dev/null || true)"
+case "$PS_ARGS" in
+  *"$AI0_SID"*|*"$AI0_KEY"*) fail "secrets leaked in ps args: $PS_ARGS" ;;
+esac
+echo "   OK Background runner PID=$BG_PID survived SIGHUP with zero secrets in ps args"
 
 BG_WAIT="$(sh "$AGENT" wait "$BG_STATE" 45)"
 echo "$BG_WAIT" | grep -q "^CONNECTED=1$" && echo "$BG_WAIT" | grep -q "^MODE=background$" || fail "bg handshake failed: $BG_WAIT"

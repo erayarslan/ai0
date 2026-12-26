@@ -43,21 +43,21 @@ Ask your agent:
 Start an ai0 session so I can connect you to my other computer.
 ```
 
-Your agent will generate a fresh one-time session key and reply with ready-to-copy **Linux / macOS** and **Windows** commands.
+Your agent will generate a fresh one-time session token and reply with ready-to-copy **Linux / macOS** and **Windows** commands plus the token to paste.
 
-### 3. Paste the command on the other PC
+### 3. Run the command on the other PC & paste the token
 
 **Linux / macOS**:
 ```sh
-sh -c "$(curl -fsSL https://raw.githubusercontent.com/erayarslan/ai0/main/ai0.sh)" _ <SID> <KEY>
+curl -fsSL https://raw.githubusercontent.com/erayarslan/ai0/main/ai0.sh | sh
 ```
 
 **Windows (PowerShell)**:
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/erayarslan/ai0/main/ai0.ps1))) <SID> <KEY>
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/erayarslan/ai0/main/ai0.ps1)))
 ```
 
-It detaches into the background right away, so you can close the terminal and keep working.
+When prompted (`[ai0] Paste session token (hidden):`), paste the `<SID>:<KEY>` token from your agent and hit Enter. The token is hidden while pasted — it never enters shell history or process lists — and `ai0` detaches into the background right away so you can close the terminal.
 
 ### 4. Ask your agent to work — or stop the session
 
@@ -91,8 +91,10 @@ You can also stop it locally on the remote PC anytime with `kill <PID>` (Linux/m
   No. Everything is end-to-end encrypted (AES-256-CBC + HMAC-SHA256) with a fresh key generated per session.
 - **Does it stay installed after a reboot?**
   No. Nothing is added to startup, cron, systemd, or the Windows Registry.
+- **Does the session key end up in shell history or `ps`?**
+  No. The runner reads `<SID>:<KEY>` from a hidden `/dev/tty` (`stty -echo`) or PowerShell `Read-Host -AsSecureString` prompt, so secrets never touch shell history or process arguments.
 - **Can I approve each command manually instead of auto-approve?**
-  Yes — add `--prompt` (Linux/macOS) or `-Prompt` (Windows) to the one-liner to confirm every command interactively. Add `--fg` / `-Fg` to keep logs visible in the foreground.
+  Yes — add `--prompt` on Linux/macOS (`curl ... | sh -s -- --prompt`) or `-Prompt` on Windows to confirm every command interactively. Add `--fg` / `-Fg` to keep logs visible in the foreground.
 - **Can I run my own relay instead of `ppng.io`?**
   Yes, with one Docker command:
   ```sh

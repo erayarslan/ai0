@@ -4,8 +4,10 @@
 # timeout with full process-tree kill, binary-safe E2EE push/pull, persistent CWD, and approval mode.
 #
 # Usage:
-#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/erayarslan/ai0/main/ai0.ps1))) <SID> <KEY> [-Fg] [-Prompt] [-Relay URL]
-#   $env:AI0_SID="<SID>"; $env:AI0_KEY="<KEY>"; .\ai0.ps1 [-Fg] [-Prompt] [-Relay URL]
+#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/erayarslan/ai0/main/ai0.ps1))) [-Fg] [-Prompt] [-Relay URL]
+#   irm https://raw.githubusercontent.com/erayarslan/ai0/main/ai0.ps1 | iex
+#   (Prompts for <SID>:<KEY> with masked input so secrets never land in PowerShell history or process args.)
+#   Non-interactive: .\ai0.ps1 <SID>:<KEY> [-Fg] [-Prompt] [-Relay URL]
 
 param(
     [Parameter(Position = 0)] [string]$Sid = $env:AI0_SID,
@@ -39,14 +41,53 @@ if ($Auto -or ($env:AI0_AUTO -eq "1")) { $AutoApprove = $true }
 if ($env:AI0_BG -eq "0") { $Fg = $true }
 $Relay = $Relay.TrimEnd('/')
 
+if ((-not [string]::IsNullOrWhiteSpace($Sid)) -and $Sid.Contains(":") -and [string]::IsNullOrWhiteSpace($Key)) {
+    $colonIdx = $Sid.IndexOf(":")
+    $Key = $Sid.Substring($colonIdx + 1).Trim()
+    $Sid = $Sid.Substring(0, $colonIdx).Trim()
+}
+
 if ([string]::IsNullOrWhiteSpace($Sid) -or [string]::IsNullOrWhiteSpace($Key)) {
-    Write-Error "Usage: ai0.ps1 <SID> <KEY> [-Fg] [-Prompt] [-Relay https://ppng.io]"
-    exit 2
+    $tok = ""
+    if (-not [Console]::IsInputRedirected) {
+        try {
+            $sec = Read-Host -AsSecureString "[ai0] Paste session token (hidden)"
+            if ($null -ne $sec) {
+                $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
+                try {
+                    $tok = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
+                } finally {
+                    [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+                    $sec.Dispose()
+                }
+            }
+        } catch {
+            $tok = ""
+        }
+    } else {
+        $tok = [Console]::In.ReadLine()
+    }
+    $tok = if ($null -ne $tok) { $tok.Trim() } else { "" }
+    if ($tok.Contains(":")) {
+        $colonIdx = $tok.IndexOf(":")
+        $Sid = $tok.Substring(0, $colonIdx).Trim()
+        $Key = $tok.Substring($colonIdx + 1).Trim()
+    } elseif ($tok -match '^\S+\s+\S+$') {
+        $tokParts = $tok -split '\s+', 2
+        $Sid = $tokParts[0].Trim()
+        $Key = $tokParts[1].Trim()
+    }
+    $tok = $null
+}
+
+if ([string]::IsNullOrWhiteSpace($Sid) -or [string]::IsNullOrWhiteSpace($Key)) {
+    Write-Error "Usage: ai0.ps1 [<SID>:<KEY>] [-Fg] [-Prompt] [-Relay https://ppng.io]"
+    return
 }
 
 if (-not ($Relay.StartsWith("https://") -or $Relay.StartsWith("http://127.0.0.1") -or $Relay.StartsWith("http://localhost"))) {
     Write-Error "[ai0] relay must use https:// (got $Relay)"
-    exit 1
+    return
 }
 
 # --- Default background mode: truly detached hidden process (escapes terminal/SSH Job Objects) ---
@@ -60,8 +101,11 @@ if ((-not $Fg) -and (-not $BgChild)) {
     $srcText = $null
     if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
         $srcText = [System.IO.File]::ReadAllText($PSCommandPath, $Utf8NoBom)
-    } else {
+    } elseif ($MyInvocation.MyCommand -and ($MyInvocation.MyCommand.PSObject.Properties.Match("ScriptBlock").Count -gt 0) -and $MyInvocation.MyCommand.ScriptBlock) {
         $srcText = $MyInvocation.MyCommand.ScriptBlock.ToString()
+    } else {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $srcText = (Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/erayarslan/ai0/main/ai0.ps1").Content
     }
     [System.IO.File]::WriteAllText($bgScript, $srcText, $Utf8WithBom)
 
@@ -139,7 +183,7 @@ if ((-not $Fg) -and (-not $BgChild)) {
     Write-Host "[ai0] Running in background (PID=${bgPid}) - safe to close this terminal."
     Write-Host "[ai0] Ephemeral session: stops on agent close, idle (${MaxIdleSec}s), reboot, or: Stop-Process -Id ${bgPid}"
     Write-Host "[ai0] Live log: Get-Content -Wait `"$bgLog`""
-    exit 0
+    return
 }
 
 if ($BgChild) {
