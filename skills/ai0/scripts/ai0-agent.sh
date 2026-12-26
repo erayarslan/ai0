@@ -98,12 +98,29 @@ ai0_open_file() {
     return 0
 }
 
+is_ntfy_relay() {
+    case "$1" in
+        ntfy://*|ntfy+http://*|https://ntfy.sh|https://ntfy.sh/*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+relay_http_base() {
+    case "$1" in
+        ntfy://*) printf 'https://%s' "${1#ntfy://}" ;;
+        ntfy+http://*) printf 'http://%s' "${1#ntfy+http://}" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
 relay_post_file() {
     _rp_ch="$1"
     _rp_file="$2"
     _rp_timeout="${3:-60}"
+    _rp_relay="${4:-$AI0_RELAY}"
+    _rp_base="$(relay_http_base "$_rp_relay")"
     _rp_proto=""
-    case "$AI0_RELAY" in
+    case "$_rp_base" in
         https://*) _rp_proto="--proto =https --tlsv1.2" ;;
     esac
     _rp_t0="$(date +%s)"
@@ -112,7 +129,7 @@ relay_post_file() {
         -H "Content-Type: text/plain" \
         --data-binary "@${_rp_file}" \
         -o /dev/null -w '%{http_code}' \
-        "${AI0_RELAY}/${_rp_ch}" 2>/dev/null || echo "000")"
+        "${_rp_base}/${_rp_ch}" 2>/dev/null || echo "000")"
     if [ "$_rp_code" = "200" ] || [ "$_rp_code" = "201" ] || [ "$_rp_code" = "204" ]; then
         return 0
     fi
@@ -122,12 +139,68 @@ relay_post_file() {
     return 1
 }
 
+relay_get_ntfy_file() {
+    _rgn_ch="$1"
+    _rgn_file="$2"
+    _rgn_timeout="${3:-60}"
+    _rgn_relay="${4:-$AI0_RELAY}"
+    _rgn_base="$(relay_http_base "$_rgn_relay")"
+    _rgn_proto=""
+    case "$_rgn_base" in
+        https://*) _rgn_proto="--proto =https --tlsv1.2" ;;
+    esac
+    _rgn_t0="$(date +%s)"
+    _rgn_stream="${AI0_TMP}/ntfy_stream.$$.${_rgn_ch}"
+    : > "$_rgn_file"
+    : > "$_rgn_stream"
+    # shellcheck disable=SC2086
+    curl -sSN $_rgn_proto --max-time "$_rgn_timeout" \
+        "${_rgn_base}/${_rgn_ch}/json?since=all" > "$_rgn_stream" 2>/dev/null &
+    _rgn_pid=$!
+    while kill -0 "$_rgn_pid" 2>/dev/null; do
+        if grep -q '"event":"message".*}[[:space:]]*$' "$_rgn_stream" 2>/dev/null && [ "$(tail -c 1 "$_rgn_stream" | wc -l | awk '{print $1}')" -eq 1 ]; then
+            kill "$_rgn_pid" 2>/dev/null || true
+            break
+        fi
+        sleep 0.2 2>/dev/null || sleep 1
+    done
+    wait "$_rgn_pid" 2>/dev/null || true
+    _rgn_line="$(awk '/"event":"message"/ && /\}[[:space:]]*$/ { last=$0 } END { if (last != "") print last }' "$_rgn_stream" 2>/dev/null || true)"
+    rm -f "$_rgn_stream"
+    if [ -n "$_rgn_line" ]; then
+        _rgn_att="$(printf '%s' "$_rgn_line" | sed -n 's/.*"attachment":{[^}]*"url":"\([^"]*\)".*/\1/p')"
+        if [ -n "$_rgn_att" ]; then
+            case "$_rgn_att" in
+                "${_rgn_base}/"*)
+                    # shellcheck disable=SC2086
+                    curl -sS $_rgn_proto --max-time "$_rgn_timeout" \
+                        -o "$_rgn_file" "$_rgn_att" 2>/dev/null || true
+                    [ -s "$_rgn_file" ] && return 0
+                    ;;
+            esac
+        else
+            printf '%s' "$_rgn_line" | sed -n 's/.*"message":"\([^"]*\)".*/\1/p' > "$_rgn_file"
+            [ -s "$_rgn_file" ] && return 0
+        fi
+    fi
+    if [ $(( $(date +%s) - _rgn_t0 )) -lt 2 ]; then
+        sleep 2
+    fi
+    return 1
+}
+
 relay_get_file() {
     _rg_ch="$1"
     _rg_file="$2"
     _rg_timeout="${3:-60}"
+    _rg_relay="${4:-$AI0_RELAY}"
+    if is_ntfy_relay "$_rg_relay"; then
+        relay_get_ntfy_file "$_rg_ch" "$_rg_file" "$_rg_timeout" "$_rg_relay"
+        return $?
+    fi
+    _rg_base="$(relay_http_base "$_rg_relay")"
     _rg_proto=""
-    case "$AI0_RELAY" in
+    case "$_rg_base" in
         https://*) _rg_proto="--proto =https --tlsv1.2" ;;
     esac
     _rg_t0="$(date +%s)"
@@ -135,7 +208,7 @@ relay_get_file() {
     # shellcheck disable=SC2086
     _rg_code="$(curl -sS $_rg_proto --max-time "$_rg_timeout" \
         -o "$_rg_file" -w '%{http_code}' \
-        "${AI0_RELAY}/${_rg_ch}" 2>/dev/null || echo "000")"
+        "${_rg_base}/${_rg_ch}" 2>/dev/null || echo "000")"
     if [ "$_rg_code" = "200" ] && [ -s "$_rg_file" ]; then
         return 0
     fi
@@ -148,6 +221,7 @@ relay_get_file() {
 load_state() {
     _ls_sf="$1"
     [ -r "$_ls_sf" ] || { echo "[ai0-agent] error: state file not found: $_ls_sf" >&2; exit 1; }
+    AI0_FALLBACK=""
     # shellcheck disable=SC1090
     . "$_ls_sf"
     AI0_ENC_KEY="$(sha256_str "ai0-enc:${AI0_KEY}")"
@@ -160,6 +234,7 @@ save_state() {
     umask 077
     cat > "$_ss_tmp" <<EOF
 AI0_RELAY='${AI0_RELAY}'
+AI0_FALLBACK='${AI0_FALLBACK:-}'
 AI0_SID='${AI0_SID}'
 AI0_KEY='${AI0_KEY}'
 AI0_SEQ='${AI0_SEQ}'
@@ -245,17 +320,39 @@ trap 'rm -rf "$AI0_TMP"' INT TERM EXIT
 
 cmd_init() {
     AI0_RELAY="${AI0_RELAY:-https://ppng.io}"
+    AI0_FALLBACK="${AI0_FALLBACK-__DEFAULT__}"
+    _relay_custom=0
     _repo="${AI0_REPO:-erayarslan/ai0}"
     _ref="${AI0_REF:-main}"
     while [ $# -gt 0 ]; do
         case "$1" in
-            --relay) AI0_RELAY="$2"; shift 2 ;;
+            --relay) AI0_RELAY="$2"; _relay_custom=1; shift 2 ;;
+            --fallback) AI0_FALLBACK="$2"; shift 2 ;;
             --repo) _repo="$2"; shift 2 ;;
             --ref) _ref="$2"; shift 2 ;;
             *) echo "[ai0-agent] unknown option: $1" >&2; exit 2 ;;
         esac
     done
     AI0_RELAY="${AI0_RELAY%/}"
+    if [ "$AI0_FALLBACK" = "__DEFAULT__" ]; then
+        if [ "$_relay_custom" -eq 0 ] && [ "$AI0_RELAY" = "https://ppng.io" ]; then
+            AI0_FALLBACK="https://ntfy.sh"
+        else
+            AI0_FALLBACK=""
+        fi
+    fi
+    AI0_FALLBACK="${AI0_FALLBACK%/}"
+
+    # Fast health check on default ppng.io; automatically switch to fallback (ntfy.sh) if ppng.io is down
+    if [ "$_relay_custom" -eq 0 ] && [ "$AI0_RELAY" = "https://ppng.io" ] && [ -n "$AI0_FALLBACK" ]; then
+        _hc="$(curl -sS --proto =https --tlsv1.2 --max-time 4 -o /dev/null -w '%{http_code}' "https://ppng.io/version" 2>/dev/null || echo "000")"
+        if [ "$_hc" != "200" ]; then
+            echo "[ai0-agent] notice: primary relay https://ppng.io unreachable (HTTP ${_hc}); using fallback ${AI0_FALLBACK}" >&2
+            AI0_RELAY="$AI0_FALLBACK"
+            AI0_FALLBACK=""
+        fi
+    fi
+
     AI0_SID="$(openssl rand -hex 16)"
     AI0_KEY="$(openssl rand -hex 32)"
     AI0_SEQ=1
@@ -266,14 +363,25 @@ cmd_init() {
 
     _sh_cmd="curl -fsSL https://raw.githubusercontent.com/${_repo}/${_ref}/ai0.sh | sh"
     _ps_cmd="& ([scriptblock]::Create((irm https://raw.githubusercontent.com/${_repo}/${_ref}/ai0.ps1)))"
+    _sh_flags=""
+    _ps_flags=""
     if [ "$AI0_RELAY" != "https://ppng.io" ]; then
-        _sh_cmd="${_sh_cmd} -s -- --relay ${AI0_RELAY}"
-        _ps_cmd="${_ps_cmd} -Relay ${AI0_RELAY}"
+        _sh_flags="${_sh_flags} --relay ${AI0_RELAY}"
+        _ps_flags="${_ps_flags} -Relay ${AI0_RELAY}"
+    fi
+    if [ -n "$AI0_FALLBACK" ] && [ "$AI0_FALLBACK" != "https://ntfy.sh" ]; then
+        _sh_flags="${_sh_flags} --fallback ${AI0_FALLBACK}"
+        _ps_flags="${_ps_flags} -Fallback ${AI0_FALLBACK}"
+    fi
+    if [ -n "$_sh_flags" ]; then
+        _sh_cmd="${_sh_cmd} -s --${_sh_flags}"
+        _ps_cmd="${_ps_cmd}${_ps_flags}"
     fi
 
     cat <<EOF
 STATE_FILE=${_state}
 RELAY=${AI0_RELAY}
+FALLBACK=${AI0_FALLBACK}
 SID=${AI0_SID}
 TOKEN=${AI0_SID}:${AI0_KEY}
 
@@ -295,9 +403,70 @@ cmd_wait() {
     load_state "$_state"
 
     _hello_ch="$(channel_id "hello" 0)"
+    _deadline=$(( $(date +%s) + _budget ))
+
+    # If a fallback relay is configured (e.g. ntfy.sh alongside ppng.io), race both
+    # in parallel so target-side failover succeeds seamlessly with zero user intervention.
+    if [ -n "$AI0_FALLBACK" ] && [ "$AI0_FALLBACK" != "$AI0_RELAY" ]; then
+        _win_dir="${AI0_TMP}/wait_race"
+        mkdir -p "$_win_dir"
+        _listen_one() {
+            _lo_tag="$1"
+            _lo_relay="$2"
+            AI0_TMP="${_win_dir}/${_lo_tag}_tmp"
+            mkdir -p "$AI0_TMP"
+            _lo_env="${_win_dir}/${_lo_tag}.env"
+            _lo_pt="${_win_dir}/${_lo_tag}.pt"
+            while [ ! -f "${_win_dir}/winner" ]; do
+                _lo_rem=$(( _deadline - $(date +%s) ))
+                [ "$_lo_rem" -gt 0 ] || break
+                _lo_step=55
+                [ "$_lo_rem" -lt "$_lo_step" ] && _lo_step="$_lo_rem"
+                if relay_get_file "$_hello_ch" "$_lo_env" "$_lo_step" "$_lo_relay"; then
+                    if ai0_open_file "hello" 0 "$_lo_env" "$_lo_pt"; then
+                        if ( set -C; : > "${_win_dir}/winner.lock" ) 2>/dev/null; then
+                            printf '%s\n' "$_lo_relay" > "${_win_dir}/winner_relay"
+                            cp "$_lo_pt" "${_win_dir}/winner_pt"
+                            : > "${_win_dir}/winner"
+                        fi
+                        return 0
+                    fi
+                fi
+            done
+        }
+        ( _listen_one "primary" "$AI0_RELAY" ) &
+        _p1=$!
+        ( _listen_one "fallback" "$AI0_FALLBACK" ) &
+        _p2=$!
+        while [ ! -f "${_win_dir}/winner" ]; do
+            if [ "$(date +%s)" -ge "$_deadline" ]; then
+                break
+            fi
+            if ! kill -0 "$_p1" 2>/dev/null && ! kill -0 "$_p2" 2>/dev/null; then
+                break
+            fi
+            sleep 0.2 2>/dev/null || sleep 1
+        done
+        kill "$_p1" "$_p2" 2>/dev/null || true
+        wait "$_p1" "$_p2" 2>/dev/null || true
+        if [ -f "${_win_dir}/winner" ]; then
+            _won_relay="$(cat "${_win_dir}/winner_relay")"
+            if [ "$_won_relay" != "$AI0_RELAY" ]; then
+                AI0_RELAY="$_won_relay"
+                AI0_FALLBACK=""
+                save_state "$_state"
+                echo "[ai0-agent] notice: target connected via fallback relay ${AI0_RELAY}" >&2
+            fi
+            echo "CONNECTED=1"
+            cat "${_win_dir}/winner_pt"
+            return 0
+        fi
+        echo "[ai0-agent] error: timed out waiting for target PC handshake" >&2
+        exit 1
+    fi
+
     _env="${AI0_TMP}/hello_env"
     _pt="${AI0_TMP}/hello_pt"
-    _deadline=$(( $(date +%s) + _budget ))
 
     while :; do
         _rem=$(( _deadline - $(date +%s) ))
@@ -308,7 +477,7 @@ cmd_wait() {
         _step=55
         [ "$_rem" -lt "$_step" ] && _step="$_rem"
 
-        if relay_get_file "$_hello_ch" "$_env" "$_step"; then
+        if relay_get_file "$_hello_ch" "$_env" "$_step" "$AI0_RELAY"; then
             if ai0_open_file "hello" 0 "$_env" "$_pt"; then
                 echo "CONNECTED=1"
                 cat "$_pt"

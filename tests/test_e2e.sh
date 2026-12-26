@@ -84,7 +84,7 @@ TARGET_PID=$!
 WAIT_OUT="$(sh "$AGENT" wait "$STATE_FILE" 45)"
 echo "$WAIT_OUT" | grep -q "^CONNECTED=1$" || fail "handshake failed: $WAIT_OUT"
 echo "$WAIT_OUT" | grep -q "^MODE=auto$" || fail "expected default MODE=auto in --fg: $WAIT_OUT"
-echo "$WAIT_OUT" | grep -q "^FEATURES=stream,timeout,push,pull,bg$" || fail "missing FEATURES: $WAIT_OUT"
+echo "$WAIT_OUT" | grep -q "^FEATURES=stream,timeout,push,pull,bg,ntfy$" || fail "missing FEATURES: $WAIT_OUT"
 echo "   OK Handshake verified ($(echo "$WAIT_OUT" | grep -E '^(PROTO|FEATURES|OS|HOST)=' | tr '\n' ' '))"
 
 # 3b. Fast command + trailing comment + verify secrets are NOT leaked in child env
@@ -391,5 +391,45 @@ fi
 [ ! -f "$L_PIDFILE" ] || fail "pidfile not removed after live-curl SIGTERM"
 rm -f "$L_LOGFILE"
 echo "   OK Instant SIGTERM while blocked on live HTTPS curl exited in $((T1 - T0))s with clean teardown"
+
+# Section 6: Automatic primary -> ntfy fallback + >4KiB ntfy attachment transfer (when running against local CI relay)
+case "${AI0_RELAY:-}" in
+  http://127.0.0.1*|http://localhost*)
+    echo "=== 6. Automatic primary -> ntfy fallback & >4KiB attachment transfer ==="
+    NTFY_FB="ntfy+${AI0_RELAY}/ntfy"
+    FB_INIT="$(sh "$AGENT" init --repo erayarslan/ai0 --relay http://127.0.0.1:1 --fallback "$NTFY_FB")"
+    FB_STATE="$(printf '%s\n' "$FB_INIT" | awk -F= '/^STATE_FILE=/{print $2}')"
+    # shellcheck disable=SC1090
+    . "$FB_STATE"
+    FB_TMP="$(cd "$(mktemp -d)" && pwd -P)"
+    FB_LOG="${FB_TMP}/fb_target.log"
+    AI0_SID="$AI0_SID" AI0_KEY="$AI0_KEY" AI0_RELAY="http://127.0.0.1:1" AI0_FALLBACK="$NTFY_FB" \
+      sh "$TARGET" --fg > "$FB_LOG" 2>&1 &
+    FB_PID=$!
+
+    FB_WAIT="$(sh "$AGENT" wait "$FB_STATE" 30)"
+    grep -q "^CONNECTED=1$" <<< "$FB_WAIT" && grep -q "^RELAY=${NTFY_FB}$" <<< "$FB_WAIT" || { kill "$FB_PID" 2>/dev/null || true; fail "fallback handshake failed: $FB_WAIT | log: $(cat "$FB_LOG")"; }
+    echo "   OK Dead primary automatically failed over to ntfy fallback ($NTFY_FB)"
+
+    FB_R1="$(sh "$AGENT" exec "$FB_STATE" 'echo hello_via_ntfy' 20)"
+    grep -q "^hello_via_ntfy$" <<< "$FB_R1" && grep -q "^EXIT=0$" <<< "$FB_R1" || { kill "$FB_PID" 2>/dev/null || true; fail "ntfy exec failed: $FB_R1"; }
+
+    FB_SRC="${FB_TMP}/big.bin"
+    FB_DST="${FB_TMP}/big_back.bin"
+    python3 -c "import os; open('${FB_SRC}','wb').write(b'\x00\xff' + os.urandom(12288) + b'\x00')"
+    FB_SHA="$(openssl dgst -sha256 < "$FB_SRC" | awk '{print $NF}')"
+    FB_PO="$(sh "$AGENT" push "$FB_STATE" "$FB_SRC" "${FB_TMP}/uploaded.bin" 30)"
+    grep -q "^EXIT=0$" <<< "$FB_PO" && grep -q "^SHA256=${FB_SHA}$" <<< "$FB_PO" || { kill "$FB_PID" 2>/dev/null || true; fail "ntfy >4KiB push failed: $FB_PO"; }
+    FB_DO="$(sh "$AGENT" pull "$FB_STATE" "${FB_TMP}/uploaded.bin" "$FB_DST" 30)"
+    grep -q "^EXIT=0$" <<< "$FB_DO" && grep -q "^SHA256=${FB_SHA}$" <<< "$FB_DO" && cmp -s "$FB_SRC" "$FB_DST" || { kill "$FB_PID" 2>/dev/null || true; fail "ntfy >4KiB pull failed: $FB_DO"; }
+    echo "   OK ntfy exec + 12 KiB (>4KiB attachment) push/pull verified byte-for-byte"
+
+    FB_CL="$(sh "$AGENT" close "$FB_STATE")"
+    grep -q "^CLOSED=1$" <<< "$FB_CL" || fail "ntfy close failed: $FB_CL"
+    wait "$FB_PID" 2>/dev/null || true
+    rm -rf "$FB_TMP"
+    echo "   OK ntfy fallback session closed cleanly"
+    ;;
+esac
 
 echo "ALL AI0 STREAMING + PUSH/PULL + BACKGROUND E2E TESTS PASSED."

@@ -130,4 +130,48 @@ echo "$VERIFY" | grep -q "ALIVE=False PIDF=False SCR=False" || fail "post-close 
 BG_PID=""
 echo "   OK [10] clean close exited PID and removed .pid & .ps1"
 
+case "$RELAY" in
+  http://127.0.0.1*|http://localhost*)
+    echo "=== 3. Windows automatic primary -> ntfy fallback & >4KiB attachment transfer ==="
+    NTFY_FB="ntfy+${RELAY}/ntfy"
+    FB_INIT="$(sh "$AGENT" init --repo erayarslan/ai0 --relay http://127.0.0.1:1 --fallback "$NTFY_FB")"
+    FB_STATE="$(printf '%s\n' "$FB_INIT" | awk -F= '/^STATE_FILE=/{print $2}')"
+    # shellcheck disable=SC1090
+    . "$FB_STATE"
+    FB_SHORT="${AI0_SID:0:8}"
+    FB_LAUNCH="$(printf '%s:%s\n' "$AI0_SID" "$AI0_KEY" | powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((Get-Content -Raw '$PS1_WIN'))) -Relay 'http://127.0.0.1:1' -Fallback '$NTFY_FB'" 2>&1 | strip_cr)"
+    FB_PID="$(printf '%s\n' "$FB_LAUNCH" | sed -n 's/.*PID=\([0-9][0-9]*\).*/\1/p' | head -n 1)"
+    [ -n "$FB_PID" ] || fail "failed to launch Windows fallback worker: $FB_LAUNCH"
+    BG_PID="$FB_PID"
+
+    FB_WAIT="$(sh "$AGENT" wait "$FB_STATE" 45 | strip_cr)"
+    grep -q "^CONNECTED=1$" <<< "$FB_WAIT" && grep -q "^RELAY=${NTFY_FB}$" <<< "$FB_WAIT" || fail "Windows ntfy fallback handshake failed: $FB_WAIT"
+    echo "   OK Windows dead primary failed over to ntfy ($NTFY_FB)"
+
+    FB_R1="$(sh "$AGENT" exec "$FB_STATE" 'Write-Output "win_ntfy_ok"' 30 | strip_cr)"
+    grep -q "^win_ntfy_ok$" <<< "$FB_R1" && grep -q "^EXIT=0$" <<< "$FB_R1" || fail "Windows ntfy exec failed: $FB_R1"
+
+    FB_SRC="${TEST_TMP}/win_ntfy.bin"
+    FB_DST="${TEST_TMP}/win_ntfy_back.bin"
+    python - "$FB_SRC" <<'PY'
+import os, sys
+open(sys.argv[1], "wb").write(b"\x00\xff" + os.urandom(12288) + b"\x00")
+PY
+    FB_SHA="$(openssl dgst -sha256 < "$FB_SRC" | awk '{print $NF}')"
+    FB_PO="$(sh "$AGENT" push "$FB_STATE" "$FB_SRC" "~/ai0-ntfy-${FB_SHORT}.bin" 45 | strip_cr)"
+    grep -q "^EXIT=0$" <<< "$FB_PO" && grep -q "^SHA256=${FB_SHA}$" <<< "$FB_PO" || fail "Windows ntfy push failed: $FB_PO"
+    FB_DO="$(sh "$AGENT" pull "$FB_STATE" "~/ai0-ntfy-${FB_SHORT}.bin" "$FB_DST" 45 | strip_cr)"
+    grep -q "^EXIT=0$" <<< "$FB_DO" && grep -q "^SHA256=${FB_SHA}$" <<< "$FB_DO" && cmp -s "$FB_SRC" "$FB_DST" || fail "Windows ntfy pull failed: $FB_DO"
+    powershell.exe -NoProfile -Command "Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path \$HOME 'ai0-ntfy-${FB_SHORT}.bin')" >/dev/null 2>&1 || true
+    echo "   OK Windows ntfy exec + 12 KiB (>4KiB attachment) push/pull verified"
+
+    FB_CL="$(sh "$AGENT" close "$FB_STATE" | strip_cr)"
+    grep -q "^CLOSED=1$" <<< "$FB_CL" || fail "Windows ntfy close failed: $FB_CL"
+    sleep 3
+    BG_PID=""
+    powershell.exe -NoProfile -Command "Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path ([IO.Path]::GetTempPath()) 'ai0-${FB_SHORT}.log')" >/dev/null 2>&1 || true
+    echo "   OK Windows ntfy fallback closed cleanly"
+    ;;
+esac
+
 echo "ALL WINDOWS AI0 E2E TESTS PASSED."

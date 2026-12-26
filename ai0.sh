@@ -12,6 +12,8 @@
 set -eu
 
 AI0_RELAY="${AI0_RELAY:-https://ppng.io}"
+AI0_FALLBACK="${AI0_FALLBACK-__DEFAULT__}"
+AI0_RELAY_CUSTOM=0
 AI0_SID="${AI0_SID:-}"
 AI0_KEY="${AI0_KEY:-}"
 AI0_BG="${AI0_BG:-1}"
@@ -40,7 +42,8 @@ Options:
   --keep-open    Keep launching terminal open in background mode
   --auto         Auto-approve commands without prompting (default)
   --prompt       Require interactive [y/N/a/q] per-command approval in foreground (implies --fg)
-  --relay URL    Override Piping Server relay (default: https://ppng.io)
+  --relay URL    Override relay (default: https://ppng.io; supports ntfy.sh / ntfy://)
+  --fallback URL Override fallback relay (default: https://ntfy.sh when using ppng.io; "" disables)
   -h, --help     Show this help
 EOF
 }
@@ -71,6 +74,12 @@ while [ $# -gt 0 ]; do
         --relay)
             [ $# -ge 2 ] || { echo "[ai0] error: --relay requires a URL" >&2; exit 2; }
             AI0_RELAY="$2"
+            AI0_RELAY_CUSTOM=1
+            shift 2
+            ;;
+        --fallback)
+            [ $# -ge 2 ] || { echo "[ai0] error: --fallback requires a URL" >&2; exit 2; }
+            AI0_FALLBACK="$2"
             shift 2
             ;;
         -h|--help)
@@ -97,6 +106,36 @@ while [ $# -gt 0 ]; do
 done
 
 AI0_RELAY="${AI0_RELAY%/}"
+if [ "$AI0_FALLBACK" = "__DEFAULT__" ]; then
+    if [ "$AI0_RELAY_CUSTOM" -eq 0 ] && [ "$AI0_RELAY" = "https://ppng.io" ]; then
+        AI0_FALLBACK="https://ntfy.sh"
+    else
+        AI0_FALLBACK=""
+    fi
+fi
+AI0_FALLBACK="${AI0_FALLBACK%/}"
+
+validate_relay_url() {
+    case "$1" in
+        https://*|ntfy://*|http://127.0.0.1*|http://localhost*|ntfy+http://127.0.0.1*|ntfy+http://localhost*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+is_ntfy_relay() {
+    case "$1" in
+        ntfy://*|ntfy+http://*|https://ntfy.sh|https://ntfy.sh/*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+relay_http_base() {
+    case "$1" in
+        ntfy://*) printf 'https://%s' "${1#ntfy://}" ;;
+        ntfy+http://*) printf 'http://%s' "${1#ntfy+http://}" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
 
 is_valid_creds() {
     _vc_sid="$1"
@@ -181,13 +220,14 @@ for dep in curl openssl awk fold tr wc tail sed; do
     fi
 done
 
-case "$AI0_RELAY" in
-    https://*|http://127.0.0.1*|http://localhost*) ;;
-    *)
-        echo "[ai0] error: relay must use https:// (got $AI0_RELAY)" >&2
-        exit 1
-        ;;
-esac
+if ! validate_relay_url "$AI0_RELAY"; then
+    echo "[ai0] error: relay must use https:// or ntfy:// (got $AI0_RELAY)" >&2
+    exit 1
+fi
+if [ -n "$AI0_FALLBACK" ] && ! validate_relay_url "$AI0_FALLBACK"; then
+    echo "[ai0] error: fallback relay must use https:// or ntfy:// (got $AI0_FALLBACK)" >&2
+    exit 1
+fi
 
 AI0_TICK="0.2"
 if ! sleep 0.1 2>/dev/null; then
@@ -316,8 +356,9 @@ relay_post_file() {
     _rp_ch="$1"
     _rp_file="$2"
     _rp_timeout="${3:-60}"
+    _rp_base="$(relay_http_base "$AI0_RELAY")"
     _rp_proto=""
-    case "$AI0_RELAY" in
+    case "$_rp_base" in
         https://*) _rp_proto="--proto =https --tlsv1.2" ;;
     esac
     _rp_t0="$(date +%s)"
@@ -328,7 +369,7 @@ relay_post_file() {
         -H "Content-Type: text/plain" \
         --data-binary "@${_rp_file}" \
         -o /dev/null -w '%{http_code}' \
-        "${AI0_RELAY}/${_rp_ch}" > "$_rp_cf" 2>/dev/null &
+        "${_rp_base}/${_rp_ch}" > "$_rp_cf" 2>/dev/null &
     AI0_CURL_PID=$!
     set +e
     wait "$AI0_CURL_PID" 2>/dev/null
@@ -345,12 +386,75 @@ relay_post_file() {
     return 1
 }
 
+relay_get_ntfy_file() {
+    _rgn_ch="$1"
+    _rgn_file="$2"
+    _rgn_timeout="${3:-$AI0_POLL_TIMEOUT}"
+    _rgn_base="$(relay_http_base "$AI0_RELAY")"
+    _rgn_proto=""
+    case "$_rgn_base" in
+        https://*) _rgn_proto="--proto =https --tlsv1.2" ;;
+    esac
+    _rgn_t0="$(date +%s)"
+    _rgn_stream="${AI0_TMP}/ntfy_stream"
+    : > "$_rgn_file"
+    : > "$_rgn_stream"
+    # shellcheck disable=SC2086
+    curl -sSN $_rgn_proto --max-time "$_rgn_timeout" \
+        "${_rgn_base}/${_rgn_ch}/json?since=all" > "$_rgn_stream" 2>/dev/null &
+    AI0_CURL_PID=$!
+    while kill -0 "$AI0_CURL_PID" 2>/dev/null; do
+        if grep -q '"event":"message".*}[[:space:]]*$' "$_rgn_stream" 2>/dev/null && [ "$(tail -c 1 "$_rgn_stream" | wc -l | awk '{print $1}')" -eq 1 ]; then
+            kill "$AI0_CURL_PID" 2>/dev/null || true
+            break
+        fi
+        sleep "$AI0_TICK" 2>/dev/null || sleep 1
+    done
+    set +e
+    wait "$AI0_CURL_PID" 2>/dev/null
+    set -e
+    AI0_CURL_PID=""
+
+    _rgn_line="$(awk '/"event":"message"/ && /\}[[:space:]]*$/ { last=$0 } END { if (last != "") print last }' "$_rgn_stream" 2>/dev/null || true)"
+    rm -f "$_rgn_stream"
+    if [ -n "$_rgn_line" ]; then
+        _rgn_att="$(printf '%s' "$_rgn_line" | sed -n 's/.*"attachment":{[^}]*"url":"\([^"]*\)".*/\1/p')"
+        if [ -n "$_rgn_att" ]; then
+            case "$_rgn_att" in
+                "${_rgn_base}/"*)
+                    # shellcheck disable=SC2086
+                    curl -sS $_rgn_proto --max-time "$_rgn_timeout" \
+                        -o "$_rgn_file" "$_rgn_att" 2>/dev/null &
+                    AI0_CURL_PID=$!
+                    set +e
+                    wait "$AI0_CURL_PID" 2>/dev/null
+                    set -e
+                    AI0_CURL_PID=""
+                    [ -s "$_rgn_file" ] && return 0
+                    ;;
+            esac
+        else
+            printf '%s' "$_rgn_line" | sed -n 's/.*"message":"\([^"]*\)".*/\1/p' > "$_rgn_file"
+            [ -s "$_rgn_file" ] && return 0
+        fi
+    fi
+    if [ "$AI0_CLOSING" -eq 0 ] && [ $(( $(date +%s) - _rgn_t0 )) -lt 2 ]; then
+        interruptible_sleep 2
+    fi
+    return 1
+}
+
 relay_get_file() {
+    if is_ntfy_relay "$AI0_RELAY"; then
+        relay_get_ntfy_file "$@"
+        return $?
+    fi
     _rg_ch="$1"
     _rg_file="$2"
     _rg_timeout="${3:-$AI0_POLL_TIMEOUT}"
+    _rg_base="$(relay_http_base "$AI0_RELAY")"
     _rg_proto=""
-    case "$AI0_RELAY" in
+    case "$_rg_base" in
         https://*) _rg_proto="--proto =https --tlsv1.2" ;;
     esac
     _rg_t0="$(date +%s)"
@@ -360,7 +464,7 @@ relay_get_file() {
     # shellcheck disable=SC2086
     curl -sS $_rg_proto --max-time "$_rg_timeout" \
         -o "$_rg_file" -w '%{http_code}' \
-        "${AI0_RELAY}/${_rg_ch}" > "$_rg_cf" 2>/dev/null &
+        "${_rg_base}/${_rg_ch}" > "$_rg_cf" 2>/dev/null &
     AI0_CURL_PID=$!
     set +e
     wait "$AI0_CURL_PID" 2>/dev/null
@@ -499,12 +603,15 @@ ai0_run() {
     fi
     echo "============================================================"
 
-    # --- Step 1: Send encrypted hello handshake (seq 0) ---
+    # --- Step 1: Send encrypted hello handshake (seq 0) with automatic fallback ---
     _hello_pt="${AI0_TMP}/hello_pt"
     _hello_env="${AI0_TMP}/hello_env"
-    cat > "$_hello_pt" <<EOF
+    _hello_ch="$(channel_id "hello" 0)"
+    _write_hello() {
+        cat > "$_hello_pt" <<EOF
 PROTO=stream-v1
-FEATURES=stream,timeout,push,pull,bg
+FEATURES=stream,timeout,push,pull,bg,ntfy
+RELAY=${AI0_RELAY}
 OS=${AI0_OS}
 ARCH=${AI0_ARCH}
 HOST=${AI0_HOST}
@@ -513,27 +620,61 @@ CWD=${AI0_CWD}
 SHELL=${AI0_SHELL}
 MODE=$( [ "$AI0_BG" = "1" ] && echo "background" || { [ "$AI0_AUTO" = "1" ] && echo "auto" || echo "approval"; } )
 EOF
+        ai0_seal_file "hello" 0 "$_hello_pt" "$_hello_env"
+    }
 
-ai0_seal_file "hello" 0 "$_hello_pt" "$_hello_env"
-_hello_ch="$(channel_id "hello" 0)"
-echo "[ai0] Waiting for agent handshake..."
-_connected=0
-_tries=0
-while [ "$_tries" -lt 10 ]; do
-    if relay_post_file "$_hello_ch" "$_hello_env" 45; then
-        _connected=1
-        break
+    _connected=0
+    _tries=0
+    _primary_tries=10
+    _primary_to=45
+    if [ -n "$AI0_FALLBACK" ] && [ "$AI0_FALLBACK" != "$AI0_RELAY" ]; then
+        _primary_tries=2
+        _primary_to=15
+        # Fast 4s reachability probe when primary is a Piping Server so blackhole firewalls fail over quickly
+        if ! is_ntfy_relay "$AI0_RELAY"; then
+            _hc_base="$(relay_http_base "$AI0_RELAY")"
+            _hc_proto=""
+            case "$_hc_base" in https://*) _hc_proto="--proto =https --tlsv1.2" ;; esac
+            # shellcheck disable=SC2086
+            _hc_code="$(curl -sS $_hc_proto --max-time 4 -o /dev/null -w '%{http_code}' "${_hc_base}/version" 2>/dev/null || echo "000")"
+            if [ "$_hc_code" != "200" ]; then
+                _primary_tries=0
+            fi
+        fi
     fi
-    _tries=$((_tries + 1))
-    echo "[ai0] Handshake retry (${_tries}/10)..."
-done
 
-if [ "$_connected" -ne 1 ]; then
-    echo "[ai0] error: timed out waiting for agent to accept handshake" >&2
-    exit 1
-fi
+    _write_hello
+    echo "[ai0] Waiting for agent handshake..."
+    while [ "$_tries" -lt "$_primary_tries" ]; do
+        if relay_post_file "$_hello_ch" "$_hello_env" "$_primary_to"; then
+            _connected=1
+            break
+        fi
+        _tries=$((_tries + 1))
+        echo "[ai0] Handshake retry (${_tries}/${_primary_tries})..."
+    done
 
-echo "[ai0] Connected! Waiting for commands..."
+    if [ "$_connected" -ne 1 ] && [ -n "$AI0_FALLBACK" ] && [ "$AI0_FALLBACK" != "$AI0_RELAY" ]; then
+        echo "[ai0] Primary relay (${AI0_RELAY}) unreachable; falling back to ${AI0_FALLBACK}..."
+        AI0_RELAY="$AI0_FALLBACK"
+        _write_hello
+        _tries=0
+        while [ "$_tries" -lt 6 ]; do
+            if relay_post_file "$_hello_ch" "$_hello_env" 30; then
+                _connected=1
+                break
+            fi
+            _tries=$((_tries + 1))
+            echo "[ai0] Fallback handshake retry (${_tries}/6)..."
+        done
+    fi
+
+    if [ "$_connected" -ne 1 ]; then
+        echo "[ai0] error: timed out waiting for agent to accept handshake" >&2
+        exit 1
+    fi
+
+    echo "[ai0] Connected via ${AI0_RELAY}! Waiting for commands..."
 
 # --- Step 2: Command / Transfer loop (seq = 1, 2, ...) ---
 AI0_SEQ=1
@@ -772,7 +913,7 @@ while :; do
         command -v bash >/dev/null 2>&1 && _run_shell="bash"
 
         {
-            printf 'unset AI0_SID AI0_KEY AI0_ENC_KEY AI0_MAC_KEY\n'
+            printf 'unset AI0_SID AI0_KEY AI0_ENC_KEY AI0_MAC_KEY AI0_FALLBACK\n'
             printf 'cd %s 2>/dev/null || true\n' "'$(printf '%s' "$AI0_CWD" | sed "s/'/'\\\\''/g")'"
             cat "$_cmd_body"
             printf '\n__ai0_rc=$?\n'

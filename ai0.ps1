@@ -18,6 +18,7 @@ param(
     [switch]$Prompt,
     [switch]$BgChild,
     [string]$Relay = $(if ($env:AI0_RELAY) { $env:AI0_RELAY } else { "https://ppng.io" }),
+    [string]$Fallback = $(if ($null -ne $env:AI0_FALLBACK) { $env:AI0_FALLBACK } else { "__DEFAULT__" }),
     [string]$LogFile = "",
     [string]$PidFile = "",
     [string]$SelfScript = "",
@@ -42,6 +43,28 @@ if ($Auto -or ($env:AI0_AUTO -eq "1")) { $AutoApprove = $true }
 if ($env:AI0_BG -eq "0") { $Fg = $true }
 if ($env:AI0_KEEP_OPEN -eq "1") { $KeepOpen = $true }
 $Relay = $Relay.TrimEnd('/')
+if ($Fallback -eq "__DEFAULT__") {
+    if ((-not $PSBoundParameters.ContainsKey("Relay")) -and ($Relay -eq "https://ppng.io")) {
+        $Fallback = "https://ntfy.sh"
+    } else {
+        $Fallback = ""
+    }
+}
+$Fallback = $Fallback.TrimEnd('/')
+
+function Test-RelayUrl([string]$U) {
+    return $U.StartsWith("https://") -or $U.StartsWith("ntfy://") -or $U.StartsWith("http://127.0.0.1") -or $U.StartsWith("http://localhost") -or $U.StartsWith("ntfy+http://127.0.0.1") -or $U.StartsWith("ntfy+http://localhost")
+}
+
+function Test-IsNtfyRelay([string]$U) {
+    return $U.StartsWith("ntfy://") -or $U.StartsWith("ntfy+http://") -or $U -eq "https://ntfy.sh" -or $U.StartsWith("https://ntfy.sh/")
+}
+
+function Get-RelayHttpBase([string]$U) {
+    if ($U.StartsWith("ntfy://")) { return "https://" + $U.Substring(7) }
+    if ($U.StartsWith("ntfy+http://")) { return "http://" + $U.Substring(12) }
+    return $U
+}
 
 function Test-Ai0Creds([string]$S, [string]$K) {
     if ([string]::IsNullOrWhiteSpace($S) -or [string]::IsNullOrWhiteSpace($K)) { return $false }
@@ -102,8 +125,12 @@ if (-not (Test-Ai0Creds $Sid $Key)) {
     return
 }
 
-if (-not ($Relay.StartsWith("https://") -or $Relay.StartsWith("http://127.0.0.1") -or $Relay.StartsWith("http://localhost"))) {
-    [Console]::Error.WriteLine("[ai0] error: relay must use https:// (got $Relay)")
+if (-not (Test-RelayUrl $Relay)) {
+    [Console]::Error.WriteLine("[ai0] error: relay must use https:// or ntfy:// (got $Relay)")
+    return
+}
+if (-not [string]::IsNullOrEmpty($Fallback) -and -not (Test-RelayUrl $Fallback)) {
+    [Console]::Error.WriteLine("[ai0] error: fallback relay must use https:// or ntfy:// (got $Fallback)")
     return
 }
 
@@ -135,6 +162,7 @@ if ((-not $Fg) -and (-not $BgChild)) {
         "-BgChild",
         "-Auto",
         "-Relay", "`"$Relay`"",
+        "-Fallback", "`"$Fallback`"",
         "-LogFile", "`"$bgLog`"",
         "-PidFile", "`"$bgPidFile`"",
         "-SelfScript", "`"$bgScript`"",
@@ -153,13 +181,14 @@ if ((-not $Fg) -and (-not $BgChild)) {
         try {
             $envList = New-Object 'System.Collections.Generic.List[string]'
             foreach ($entry in [System.Environment]::GetEnvironmentVariables().GetEnumerator()) {
-                if ($entry.Key -notin @("AI0_SID", "AI0_KEY", "AI0_RELAY", "AI0_AUTO")) {
+                if ($entry.Key -notin @("AI0_SID", "AI0_KEY", "AI0_RELAY", "AI0_FALLBACK", "AI0_AUTO")) {
                     $envList.Add("$($entry.Key)=$($entry.Value)")
                 }
             }
             $envList.Add("AI0_SID=$Sid")
             $envList.Add("AI0_KEY=$Key")
             $envList.Add("AI0_RELAY=$Relay")
+            $envList.Add("AI0_FALLBACK=$Fallback")
             $envList.Add("AI0_AUTO=1")
 
             $startup = New-CimInstance -ClassName Win32_ProcessStartup -Property @{
@@ -190,6 +219,7 @@ if ((-not $Fg) -and (-not $BgChild)) {
         $psi.EnvironmentVariables["AI0_SID"] = $Sid
         $psi.EnvironmentVariables["AI0_KEY"] = $Key
         $psi.EnvironmentVariables["AI0_RELAY"] = $Relay
+        $psi.EnvironmentVariables["AI0_FALLBACK"] = $Fallback
         $psi.EnvironmentVariables["AI0_AUTO"] = "1"
         $p = [System.Diagnostics.Process]::Start($psi)
         $bgPid = [int]$p.Id
@@ -353,12 +383,13 @@ function Unprotect-Ai0Message([string]$ExpectedDir, [int]$ExpectedSeq, [string]$
 
 function Send-Relay([string]$Channel, [string]$Body, [int]$TimeoutSec = 45) {
     $t0 = Get-Date
+    $base = Get-RelayHttpBase $script:Relay
     $client = New-Object System.Net.Http.HttpClient
     $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
     $ok = $false
     try {
         $content = New-Object System.Net.Http.StringContent($Body, $Utf8NoBom, "text/plain")
-        $resp = $client.PostAsync("${Relay}/${Channel}", $content).GetAwaiter().GetResult()
+        $resp = $client.PostAsync("${base}/${Channel}", $content).GetAwaiter().GetResult()
         $ok = $resp.IsSuccessStatusCode
     } catch {
         $ok = $false
@@ -371,13 +402,71 @@ function Send-Relay([string]$Channel, [string]$Body, [int]$TimeoutSec = 45) {
     return $ok
 }
 
-function Receive-Relay([string]$Channel, [int]$TimeoutSec = 55) {
+function Receive-NtfyRelay([string]$Channel, [int]$TimeoutSec = 55) {
     $t0 = Get-Date
+    $base = Get-RelayHttpBase $script:Relay
     $client = New-Object System.Net.Http.HttpClient
     $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
     $txt = $null
     try {
-        $resp = $client.GetAsync("${Relay}/${Channel}").GetAwaiter().GetResult()
+        $resp = $client.GetAsync("${base}/${Channel}/json?since=all", [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+        if ($resp.IsSuccessStatusCode) {
+            $stream = $resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+            $reader = New-Object System.IO.StreamReader($stream, $Utf8NoBom)
+            try {
+                while ($null -ne ($line = $reader.ReadLine())) {
+                    if ($line -match '"event"\s*:\s*"message"') {
+                        $obj = $line | ConvertFrom-Json
+                        if ($obj.PSObject.Properties.Match("attachment").Count -gt 0 -and $null -ne $obj.attachment -and $obj.attachment.url) {
+                            $attUrl = [string]$obj.attachment.url
+                            if ($attUrl.StartsWith("${base}/")) {
+                                $dlClient = New-Object System.Net.Http.HttpClient
+                                $dlClient.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
+                                try {
+                                    $dlResp = $dlClient.GetAsync($attUrl).GetAwaiter().GetResult()
+                                    if ($dlResp.IsSuccessStatusCode) {
+                                        $txt = $dlResp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                                    }
+                                } finally {
+                                    $dlClient.Dispose()
+                                }
+                            }
+                        } elseif ($obj.PSObject.Properties.Match("message").Count -gt 0 -and -not [string]::IsNullOrEmpty([string]$obj.message)) {
+                            $txt = [string]$obj.message
+                        }
+                        break
+                    }
+                }
+            } finally {
+                $reader.Dispose()
+                $stream.Dispose()
+            }
+        }
+    } catch {
+        $txt = $null
+    } finally {
+        $client.Dispose()
+    }
+    if ([string]::IsNullOrEmpty($txt)) {
+        $txt = $null
+        if (((Get-Date) - $t0).TotalSeconds -lt 2) {
+            Start-Sleep -Seconds 2
+        }
+    }
+    return $txt
+}
+
+function Receive-Relay([string]$Channel, [int]$TimeoutSec = 55) {
+    if (Test-IsNtfyRelay $script:Relay) {
+        return Receive-NtfyRelay $Channel $TimeoutSec
+    }
+    $t0 = Get-Date
+    $base = Get-RelayHttpBase $script:Relay
+    $client = New-Object System.Net.Http.HttpClient
+    $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
+    $txt = $null
+    try {
+        $resp = $client.GetAsync("${base}/${Channel}").GetAwaiter().GetResult()
         if ($resp.IsSuccessStatusCode) {
             $body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
             if (-not [string]::IsNullOrEmpty($body)) { $txt = $body }
@@ -503,34 +592,65 @@ if ($BgChild) {
 Write-Host "============================================================"
 
 try {
-    # Step 1: Hello handshake (seq 0)
-    $helloPlain = @(
-        "PROTO=stream-v1",
-        "FEATURES=stream,timeout,push,pull,bg",
-        "OS=Windows",
-        "ARCH=${Ai0Arch}",
-        "HOST=${Ai0Host}",
-        "USER=${Ai0User}",
-        "CWD=${Ai0Cwd}",
-        "SHELL=powershell",
-        "MODE=$(if ($BgChild) { 'background' } elseif ($AutoApprove) { 'auto' } else { 'approval' })"
-    ) -join "`n"
-    $helloPlain += "`n"
-
-    $helloEnv = Protect-Ai0Message "hello" 0 $helloPlain
+    # Step 1: Hello handshake (seq 0) with automatic fallback
     $helloCh = Get-ChannelId "hello" 0
-    Write-Host "[ai0] Waiting for agent handshake..."
+    function Build-HelloEnvelope() {
+        $hp = @(
+            "PROTO=stream-v1",
+            "FEATURES=stream,timeout,push,pull,bg,ntfy",
+            "RELAY=${script:Relay}",
+            "OS=Windows",
+            "ARCH=${Ai0Arch}",
+            "HOST=${Ai0Host}",
+            "USER=${Ai0User}",
+            "CWD=${Ai0Cwd}",
+            "SHELL=powershell",
+            "MODE=$(if ($BgChild) { 'background' } elseif ($AutoApprove) { 'auto' } else { 'approval' })"
+        ) -join "`n"
+        return Protect-Ai0Message "hello" 0 ($hp + "`n")
+    }
+
     $connected = $false
-    for ($try = 1; $try -le 10; $try++) {
-        if (Send-Relay $helloCh $helloEnv 45) { $connected = $true; break }
-        Write-Host "[ai0] Handshake retry (${try}/10)..."
+    $hasFallback = (-not [string]::IsNullOrEmpty($Fallback)) -and ($Fallback -ne $script:Relay)
+    $primaryTries = if ($hasFallback) { 2 } else { 10 }
+    $primaryTo = if ($hasFallback) { 15 } else { 45 }
+    if ($hasFallback -and (-not (Test-IsNtfyRelay $script:Relay))) {
+        $hcClient = New-Object System.Net.Http.HttpClient
+        $hcClient.Timeout = [TimeSpan]::FromSeconds(4)
+        $hcOk = $false
+        try {
+            $hcBase = Get-RelayHttpBase $script:Relay
+            $hcResp = $hcClient.GetAsync("${hcBase}/version").GetAwaiter().GetResult()
+            $hcOk = $hcResp.IsSuccessStatusCode
+        } catch {
+            $hcOk = $false
+        } finally {
+            $hcClient.Dispose()
+        }
+        if (-not $hcOk) { $primaryTries = 0 }
+    }
+
+    $helloEnv = Build-HelloEnvelope
+    Write-Host "[ai0] Waiting for agent handshake..."
+    for ($try = 1; $try -le $primaryTries; $try++) {
+        if (Send-Relay $helloCh $helloEnv $primaryTo) { $connected = $true; break }
+        Write-Host "[ai0] Handshake retry (${try}/${primaryTries})..."
+    }
+    if ((-not $connected) -and $hasFallback) {
+        Write-Host "[ai0] Primary relay ($($script:Relay)) unreachable; falling back to ${Fallback}..."
+        $script:Relay = $Fallback
+        $helloEnv = Build-HelloEnvelope
+        for ($try = 1; $try -le 6; $try++) {
+            if (Send-Relay $helloCh $helloEnv 30) { $connected = $true; break }
+            Write-Host "[ai0] Fallback handshake retry (${try}/6)..."
+        }
     }
     if (-not $connected) {
         Write-Error "[ai0] timed out waiting for agent handshake"
         exit 1
     }
 
-    Write-Host "[ai0] Connected! Waiting for commands..."
+    Write-Host "[ai0] Connected via $($script:Relay)! Waiting for commands..."
 
     # Step 2: Command / Transfer loop
     $seq = 1
@@ -714,7 +834,7 @@ try {
             $escapedPwd = $pwdFile.Replace("'", "''")
             $escapedRc = $rcFile.Replace("'", "''")
             $wrapper = @"
-Remove-Item Env:AI0_SID, Env:AI0_KEY, Env:AI0_RELAY, Env:AI0_AUTO -ErrorAction SilentlyContinue
+Remove-Item Env:AI0_SID, Env:AI0_KEY, Env:AI0_RELAY, Env:AI0_FALLBACK, Env:AI0_AUTO -ErrorAction SilentlyContinue
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding(`$false)
 Set-Location -LiteralPath '$escapedCwd'
 `$global:LASTEXITCODE = 0

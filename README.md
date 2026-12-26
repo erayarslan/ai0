@@ -81,7 +81,7 @@ You can also stop it locally on the remote PC anytime with `kill <PID>` (Linux/m
 - **Works anywhere**: connects over outbound HTTPS, so no SSH setup, port forwarding, or VPN accounts are needed.
 - **Background by default, never permanent**: survives closing your terminal, but stops on `close`, idle timeout, `kill`, or reboot.
 - **Full shell + file transfer**: live command output, automatic command timeouts, persistent working directory, and file upload/download.
-- **End-to-end encrypted**: traffic passes through [`ppng.io`](https://github.com/nwtgck/piping-server) (or your own relay), which only ever sees encrypted data.
+- **End-to-end encrypted**: traffic passes through [`ppng.io`](https://github.com/nwtgck/piping-server) (with automatic fallback to [`ntfy.sh`](https://ntfy.sh) if `ppng.io` is unreachable, or your own relay), which only ever sees encrypted data.
 
 ---
 
@@ -95,12 +95,12 @@ You can also stop it locally on the remote PC anytime with `kill <PID>` (Linux/m
   No. The runner reads `<SID>:<KEY>` from a hidden `/dev/tty` (`stty -echo`) or PowerShell `Read-Host -AsSecureString` prompt, so secrets never touch shell history or process arguments.
 - **Can I approve each command manually instead of auto-approve?**
   Yes — add `--prompt` on Linux/macOS (`curl ... | sh -s -- --prompt`) or `-Prompt` on Windows to confirm every command interactively. Add `--fg` / `-Fg` to keep logs visible in the foreground, or `--keep-open` / `-KeepOpen` to keep the terminal open in background mode.
-- **Can I run my own relay instead of `ppng.io`?**
-  Yes, with one Docker command:
+- **What if `ppng.io` is down or blocked?**
+  `ai0` automatically falls back to [`ntfy.sh`](https://ntfy.sh) (still 100% E2EE). You can also use `ntfy.sh` directly (`--relay https://ntfy.sh`) or self-host your own Piping Server in one Docker command:
   ```sh
   docker run -d --restart=always -p 8080:8080 nwtgck/piping-server
   ```
-  Then pass `--relay https://your-relay.example.com` (or `-Relay` on Windows).
+  Then pass `--relay https://your-relay.example.com` (or `-Relay` on Windows) — fallback to public relays is disabled automatically whenever you specify a custom relay.
 
 ---
 

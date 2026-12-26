@@ -27,7 +27,7 @@ Run `init`:
 sh <skill-dir>/scripts/ai0-agent.sh init --repo erayarslan/ai0
 ```
 
-*(Pass `--relay https://...` if the user wants a self-hosted Piping Server instead of the default `https://ppng.io`.)*
+*(Uses `https://ppng.io` by default with automatic E2EE fallback to `https://ntfy.sh` if `ppng.io` is unreachable. Pass `--relay https://...` to force `https://ntfy.sh` or a self-hosted Piping/ntfy server; custom relays disable public fallback automatically.)*
 
 **Immediately start `wait` as a background / async shell command in the SAME turn BEFORE replying to the user** (so the relay is already listening and your runtime wakes you up automatically the moment the target PC connects):
 
