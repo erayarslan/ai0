@@ -26,18 +26,24 @@ Zero accounts. Zero servers to deploy. Zero compiled binaries. End-to-end encryp
   - Fresh 128-bit CSPRNG IV per frame, `AES-256-CBC` ciphertext, authenticated with `HMAC-SHA256` over `v1:<direction>:<seq>:<iv>:<ct_b64>`.
   - Byte-identical across Linux OpenSSL, macOS LibreSSL, and Windows PowerShell `.NET`.
   - Opaque 24-hex per-frame channel paths (`SHA256("ai0-ch:" + SID + ":" + dir + ":" + seq)[0:24]`).
-- **Ephemeral Background Mode (Default)**: Target runner detaches immediately, survives closing the terminal (`SIGHUP`-immune on Linux/macOS, hidden detached process on Windows), prints its PID, log path, and stop command, and **never persists across reboots** (no systemd/launchd/registry daemon). Pass `--fg` (or `-Fg` on Windows) to stay in the foreground with interactive `[y]es / [N]o / [a]lways / [q]uit` per-command approval.
+- **Ephemeral Background + Auto-Approve Default**: Target runner detaches immediately with auto-approve enabled, survives closing the terminal (`SIGHUP`-immune on Linux/macOS, hidden detached CIM process on Windows), prints its PID, log path, and stop command, and **never persists across reboots** (no systemd/launchd/registry daemon). Pass `--fg` / `-Fg` to stay in the foreground (still auto-approve), or `--prompt` / `-Prompt` for interactive `[y]es / [N]o / [a]lways / [q]uit` per-command approval.
 
 ---
 
 ## Quick Start
 
-### 1. Install the `ai0` skill (give this prompt to your AI agent)
+### 1. Install (or update) the `ai0` skill (give this prompt to your AI agent)
 
 Paste this prompt into any AI coding agent (Antigravity, Claude Code, Codex, OpenCode, Cursor, etc.):
 
+**Install**:
 ```text
 Install the ai0 skill from https://github.com/erayarslan/ai0 (folder `skills/ai0`) into your skills directory so you can use it to connect to remote computers.
+```
+
+**Update to latest**:
+```text
+Update your installed ai0 skill to the latest version from https://github.com/erayarslan/ai0 (folder `skills/ai0`).
 ```
 
 *(Manual alternative: copy `skills/ai0/` into `.agents/skills/ai0/`, `~/.gemini/config/skills/ai0/`, or `~/.claude/skills/ai0/`.)*
@@ -48,7 +54,7 @@ Install the ai0 skill from https://github.com/erayarslan/ai0 (folder `skills/ai0
 Start an ai0 session so I can connect you to my other computer.
 ```
 
-Your agent will generate a fresh 128-bit `SID` and 256-bit `KEY`, wait for the encrypted handshake, and print a single one-liner for you to copy.
+Your agent will generate a fresh 128-bit `SID` and 256-bit `KEY`, reply with ready-to-copy **Linux / macOS** and **Windows (PowerShell)** one-liners, and wait for the encrypted handshake.
 
 ### 3. Run the one-liner on the target PC
 
@@ -58,13 +64,13 @@ Paste the command your agent gave you on the target computer:
 ```sh
 sh -c "$(curl -fsSL https://raw.githubusercontent.com/erayarslan/ai0/main/ai0.sh)" _ <SID> <KEY>
 ```
-*(Detaches in the background so you can close the terminal; pass `--fg` for foreground `[y/N/a/q]` approval mode.)*
+*(Runs detached in the background with auto-approve by default so you can close the terminal; pass `--fg` for foreground or `--prompt` for interactive `[y/N/a/q]` approval.)*
 
 **Windows 10/11 PowerShell**:
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/erayarslan/ai0/main/ai0.ps1))) <SID> <KEY>
 ```
-*(Spawns a detached hidden process so you can close PowerShell; pass `-Fg` for foreground `[y/N/a/q]` approval mode.)*
+*(Runs detached in the background with auto-approve by default so you can close PowerShell; pass `-Fg` for foreground or `-Prompt` for interactive `[y/N/a/q]` approval.)*
 
 *(Credentials `<SID>` and `<KEY>` are passed locally after the download command, never inside GitHub URLs. You can also pass them via `AI0_SID` and `AI0_KEY` env vars.)*
 

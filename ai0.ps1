@@ -4,14 +4,15 @@
 # timeout with full process-tree kill, binary-safe E2EE push/pull, persistent CWD, and approval mode.
 #
 # Usage:
-#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/erayarslan/ai0/main/ai0.ps1))) <SID> <KEY> [-Fg] [-Auto] [-Relay URL]
-#   $env:AI0_SID="<SID>"; $env:AI0_KEY="<KEY>"; .\ai0.ps1 [-Fg] [-Auto] [-Relay URL]
+#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/erayarslan/ai0/main/ai0.ps1))) <SID> <KEY> [-Fg] [-Prompt] [-Relay URL]
+#   $env:AI0_SID="<SID>"; $env:AI0_KEY="<KEY>"; .\ai0.ps1 [-Fg] [-Prompt] [-Relay URL]
 
 param(
     [Parameter(Position = 0)] [string]$Sid = $env:AI0_SID,
     [Parameter(Position = 1)] [string]$Key = $env:AI0_KEY,
     [switch]$Fg,
     [switch]$Auto,
+    [switch]$Prompt,
     [switch]$BgChild,
     [string]$Relay = $(if ($env:AI0_RELAY) { $env:AI0_RELAY } else { "https://ppng.io" }),
     [string]$LogFile = "",
@@ -29,12 +30,17 @@ $ErrorActionPreference = "Stop"
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $Utf8WithBom = New-Object System.Text.UTF8Encoding($true)
 
-if ($env:AI0_AUTO -eq "1") { $Auto = $true }
+# Background mode and auto-approve are enabled by default.
+# Pass -Prompt (or AI0_AUTO=0 with -Fg) for interactive [y/N/a/q] approval.
+$AutoApprove = $true
+if ($env:AI0_AUTO -eq "0") { $AutoApprove = $false }
+if ($Prompt) { $AutoApprove = $false; $Fg = $true }
+if ($Auto -or ($env:AI0_AUTO -eq "1")) { $AutoApprove = $true }
 if ($env:AI0_BG -eq "0") { $Fg = $true }
 $Relay = $Relay.TrimEnd('/')
 
 if ([string]::IsNullOrWhiteSpace($Sid) -or [string]::IsNullOrWhiteSpace($Key)) {
-    Write-Error "Usage: ai0.ps1 <SID> <KEY> [-Fg] [-Auto] [-Relay https://ppng.io]"
+    Write-Error "Usage: ai0.ps1 <SID> <KEY> [-Fg] [-Prompt] [-Relay https://ppng.io]"
     exit 2
 }
 
@@ -137,7 +143,7 @@ if ((-not $Fg) -and (-not $BgChild)) {
 }
 
 if ($BgChild) {
-    $Auto = $true
+    $AutoApprove = $true
     if ($PidFile) {
         try { [System.IO.File]::WriteAllText($PidFile, "${PID}`n", $Utf8NoBom) } catch {}
     }
@@ -370,11 +376,11 @@ function Resolve-TargetPath([string]$Cwd, [string]$PathArg) {
 }
 
 function Request-Approval() {
-    if ($script:Auto) { return "allow" }
+    if ($script:AutoApprove) { return "allow" }
     $ans = Read-Host "[ai0] Allow? [y]es / [N]o / [a]lways / [q]uit"
     switch -Regex ($ans) {
         '^(y|yes)$' { return "allow" }
-        '^(a|always)$' { $script:Auto = $true; return "allow" }
+        '^(a|always)$' { $script:AutoApprove = $true; return "allow" }
         '^(q|quit)$' { return "quit" }
         default { return "deny" }
     }
@@ -387,7 +393,7 @@ $Ai0Cwd = (Get-Location).Path
 $Ai0Host = $env:COMPUTERNAME
 $Ai0User = $env:USERNAME
 $Ai0Arch = $env:PROCESSOR_ARCHITECTURE
-$ModeLabel = if ($BgChild) { "BACKGROUND (detached; survives terminal close, not reboot)" } elseif ($Auto) { "AUTO (no confirmation prompt)" } else { "APPROVAL (prompt per command)" }
+$ModeLabel = if ($BgChild) { "BACKGROUND (detached, auto-approve; survives terminal close, not reboot)" } elseif ($AutoApprove) { "AUTO (foreground, auto-approve)" } else { "APPROVAL (prompt per command)" }
 
 Write-Host "============================================================"
 Write-Host " ai0 - E2EE streaming agent interface active (Windows PowerShell)"
@@ -413,7 +419,7 @@ try {
         "USER=${Ai0User}",
         "CWD=${Ai0Cwd}",
         "SHELL=powershell",
-        "MODE=$(if ($BgChild) { 'background' } elseif ($Auto) { 'auto' } else { 'approval' })"
+        "MODE=$(if ($BgChild) { 'background' } elseif ($AutoApprove) { 'auto' } else { 'approval' })"
     ) -join "`n"
     $helloPlain += "`n"
 

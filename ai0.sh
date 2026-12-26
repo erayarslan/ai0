@@ -5,8 +5,8 @@
 # binary-safe E2EE push/pull file transfer, persistent CWD, /dev/tty approval, and Ctrl+C teardown.
 #
 # Usage:
-#   sh -c "$(curl -fsSL https://raw.githubusercontent.com/erayarslan/ai0/main/ai0.sh)" _ <SID> <KEY> [--auto] [--relay URL]
-#   AI0_SID=<SID> AI0_KEY=<KEY> sh ai0.sh [--auto] [--relay URL]
+#   sh -c "$(curl -fsSL https://raw.githubusercontent.com/erayarslan/ai0/main/ai0.sh)" _ <SID> <KEY> [--fg] [--prompt] [--relay URL]
+#   AI0_SID=<SID> AI0_KEY=<KEY> sh ai0.sh [--fg] [--prompt] [--relay URL]
 
 set -eu
 
@@ -14,7 +14,7 @@ AI0_RELAY="${AI0_RELAY:-https://ppng.io}"
 AI0_SID="${AI0_SID:-}"
 AI0_KEY="${AI0_KEY:-}"
 AI0_BG="${AI0_BG:-1}"
-AI0_AUTO="${AI0_AUTO:-0}"
+AI0_AUTO="${AI0_AUTO:-1}"
 AI0_POLL_TIMEOUT="${AI0_POLL_TIMEOUT:-55}"
 AI0_MAX_IDLE="${AI0_MAX_IDLE:-1800}"
 AI0_DEFAULT_CMD_TIMEOUT="${AI0_DEFAULT_CMD_TIMEOUT:-60}"
@@ -25,13 +25,14 @@ usage() {
 ai0 — attach an AI agent to this shell over an E2EE HTTPS rendezvous relay
 
 Usage:
-  sh ai0.sh <SID> <KEY> [--bg|--fg] [--auto] [--relay URL]
-  AI0_SID=<SID> AI0_KEY=<KEY> sh ai0.sh [--bg|--fg] [--auto] [--relay URL]
+  sh ai0.sh <SID> <KEY> [--bg|--fg] [--auto|--prompt] [--relay URL]
+  AI0_SID=<SID> AI0_KEY=<KEY> sh ai0.sh [--bg|--fg] [--auto|--prompt] [--relay URL]
 
 Options:
-  --bg           Run detached in background (default; survives terminal close, not reboot)
-  --fg           Stay in foreground with interactive [y/N/a/q] approval prompt
-  --auto         Skip per-command approval prompt in --fg mode (implied by --bg)
+  --bg           Run detached in background with auto-approve (default; survives terminal close, not reboot)
+  --fg           Stay in foreground (auto-approve by default; Ctrl+C disconnects)
+  --auto         Auto-approve commands without prompting (default)
+  --prompt       Require interactive [y/N/a/q] per-command approval in foreground (implies --fg)
   --relay URL    Override Piping Server relay (default: https://ppng.io)
   -h, --help     Show this help
 EOF
@@ -49,6 +50,11 @@ while [ $# -gt 0 ]; do
             ;;
         --auto)
             AI0_AUTO=1
+            shift
+            ;;
+        --prompt|--confirm)
+            AI0_AUTO=0
+            AI0_BG=0
             shift
             ;;
         --relay)
@@ -345,8 +351,8 @@ ai0_run() {
     AI0_SHELL="${SHELL:-/bin/sh}"
 
     _mode_label="APPROVAL (prompt per command)"
-    [ "$AI0_AUTO" = "1" ] && _mode_label="AUTO (no confirmation prompt)"
-    [ "$AI0_BG" = "1" ] && _mode_label="BACKGROUND (detached; survives terminal close, not reboot)"
+    [ "$AI0_AUTO" = "1" ] && _mode_label="AUTO (foreground, auto-approve)"
+    [ "$AI0_BG" = "1" ] && _mode_label="BACKGROUND (detached, auto-approve; survives terminal close, not reboot)"
 
     echo "============================================================"
     echo " ai0 — E2EE streaming agent interface active"

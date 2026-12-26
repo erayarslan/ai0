@@ -73,13 +73,14 @@ cleanup_test() {
 }
 trap cleanup_test EXIT
 
-AI0_SID="$AI0_SID" AI0_KEY="$AI0_KEY" AI0_RELAY="$AI0_RELAY" AI0_BG=0 AI0_AUTO=1 \
-  sh "$TARGET" > "$TARGET_LOG" 2>&1 &
+AI0_SID="$AI0_SID" AI0_KEY="$AI0_KEY" AI0_RELAY="$AI0_RELAY" \
+  sh "$TARGET" --fg > "$TARGET_LOG" 2>&1 &
 TARGET_PID=$!
 
 # 3a. Handshake
 WAIT_OUT="$(sh "$AGENT" wait "$STATE_FILE" 45)"
 echo "$WAIT_OUT" | grep -q "^CONNECTED=1$" || fail "handshake failed: $WAIT_OUT"
+echo "$WAIT_OUT" | grep -q "^MODE=auto$" || fail "expected default MODE=auto in --fg: $WAIT_OUT"
 echo "$WAIT_OUT" | grep -q "^FEATURES=stream,timeout,push,pull,bg$" || fail "missing FEATURES: $WAIT_OUT"
 echo "   OK Handshake verified ($(echo "$WAIT_OUT" | grep -E '^(PROTO|FEATURES|OS|HOST)=' | tr '\n' ' '))"
 

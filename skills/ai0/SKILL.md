@@ -26,7 +26,20 @@ sh ./scripts/ai0-agent.sh init --repo erayarslan/ai0
 
 *(Pass `--relay https://...` if the user wants a self-hosted Piping Server instead of the default `https://ppng.io`.)*
 
-Give the user the printed copy-paste one-liner for their target OS (Linux/macOS or Windows PowerShell). Do **not** log or commit the `0600` state file.
+**Always reply to the user with BOTH ready-to-copy connection commands in separate fenced code blocks** (one for **Linux / macOS** and one for **Windows PowerShell**) so the user can copy whichever OS matches their target machine in one click:
+
+- **Linux / macOS**:
+  ```sh
+  sh -c "$(curl -fsSL https://raw.githubusercontent.com/erayarslan/ai0/main/ai0.sh)" _ <SID> <KEY>
+  ```
+- **Windows (PowerShell)**:
+  ```powershell
+  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/erayarslan/ai0/main/ai0.ps1))) <SID> <KEY>
+  ```
+
+*(Replace `<SID>` and `<KEY>` with the exact values printed by `init`, including any `--relay` / `-Relay` flag if a custom relay was used. Do **not** log or commit the `0600` state file.)*
+
+Start `wait` (Step 2) in the background or right after sending the commands so the encrypted handshake completes as soon as the user pastes the one-liner on the target PC.
 
 ### 2. Wait for the target PC to connect (`wait`)
 
@@ -34,7 +47,7 @@ Give the user the printed copy-paste one-liner for their target OS (Linux/macOS 
 sh ./scripts/ai0-agent.sh wait <STATE_FILE> 300
 ```
 
-Prints `CONNECTED=1`, `PROTO`, `FEATURES`, `OS`, `ARCH`, `HOST`, `USER`, `CWD`, `SHELL`, and `MODE` (`background`, `approval`, or `auto`). By default, target runners detach into an ephemeral background process that keeps running if the user closes their terminal and exits cleanly on `close`, idle timeout, `kill`, or reboot (`--fg` / `-Fg` keeps interactive approval in the foreground).
+Prints `CONNECTED=1`, `PROTO`, `FEATURES`, `OS`, `ARCH`, `HOST`, `USER`, `CWD`, `SHELL`, and `MODE` (`background`, `auto`, or `approval`). By default, target runners detach into an ephemeral background process with auto-approve enabled, keeping running if the user closes their terminal and exiting cleanly on `close`, idle timeout, `kill`, or reboot (`--fg` / `-Fg` runs in the foreground with auto-approve; `--prompt` / `-Prompt` enables interactive per-command approval).
 
 ### 3. Run commands on the target PC (`exec`)
 
