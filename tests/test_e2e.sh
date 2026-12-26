@@ -124,8 +124,8 @@ echo "   OK cmd #7 (infinite loop timed out -> EXIT=124, TIMED_OUT=1, partial ou
 
 # 3h. Large >64 KiB lossless output after timeout
 R7="$(sh "$AGENT" exec "$STATE_FILE" 'seq 1 12000' 30)"
-LINE_COUNT="$(printf '%s\n' "$R7" | awk '/^---$/{exit} {c++} END{print c}')"
-echo "$R7" | grep -q "^EXIT=0$" && [ "$LINE_COUNT" -eq 12000 ] || fail "large output failed: lines=$LINE_COUNT"
+LINE_COUNT="$(awk '/^---$/{exit} {c++} END{print c}' <<< "$R7")"
+grep -q "^EXIT=0$" <<< "$R7" && [ "$LINE_COUNT" -eq 12000 ] || fail "large output failed: lines=$LINE_COUNT"
 echo "   OK cmd #8 (12,000-line >64KiB output lossless)"
 
 # 3i. Binary file PUSH (relative path resolved against CWD) + SHA-256 verification
