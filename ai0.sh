@@ -1,6 +1,8 @@
 #!/bin/sh
-# ai0.sh — Zero-binary, end-to-end encrypted remote shell bridge for any AI agent.
+# ai0.sh — Zero-binary, end-to-end encrypted remote shell & file bridge for any AI agent.
 # Works on Linux and macOS using only POSIX sh + curl + openssl.
+# Supports live chunked output streaming, per-command timeout with process-tree cleanup,
+# binary-safe E2EE push/pull file transfer, persistent CWD, /dev/tty approval, and Ctrl+C teardown.
 #
 # Usage:
 #   sh -c "$(curl -fsSL https://raw.githubusercontent.com/erayarslan/ai0/main/ai0.sh)" _ <SID> <KEY> [--auto] [--relay URL]
@@ -14,6 +16,8 @@ AI0_KEY="${AI0_KEY:-}"
 AI0_AUTO="${AI0_AUTO:-0}"
 AI0_POLL_TIMEOUT="${AI0_POLL_TIMEOUT:-55}"
 AI0_MAX_IDLE="${AI0_MAX_IDLE:-1800}"
+AI0_DEFAULT_CMD_TIMEOUT="${AI0_DEFAULT_CMD_TIMEOUT:-60}"
+AI0_FLUSH_BYTES="${AI0_FLUSH_BYTES:-32768}"
 
 usage() {
     cat >&2 <<'EOF'
@@ -72,7 +76,7 @@ if [ -z "$AI0_SID" ] || [ -z "$AI0_KEY" ]; then
     exit 2
 fi
 
-for dep in curl openssl awk fold tr; do
+for dep in curl openssl awk fold tr wc tail sed; do
     if ! command -v "$dep" >/dev/null 2>&1; then
         echo "[ai0] error: required tool '$dep' not found on PATH" >&2
         exit 1
@@ -87,139 +91,220 @@ case "$AI0_RELAY" in
         ;;
 esac
 
+AI0_TICK="0.2"
+if ! sleep 0.1 2>/dev/null; then
+    AI0_TICK="1"
+fi
+
 # --- Private working directory & cleanup ---
 AI0_TMP="$(mktemp -d "${TMPDIR:-/tmp}/ai0.XXXXXX")"
 chmod 700 "$AI0_TMP"
 
 AI0_SEQ=0
+AI0_CHUNK=0
 AI0_CLOSED=0
+AI0_CHILD_PID=""
 
 sha256_str() {
     printf '%s' "$1" | openssl dgst -sha256 | awk '{print $NF}'
 }
 
+sha256_file() {
+    openssl dgst -sha256 < "$1" | awk '{print $NF}'
+}
+
 channel_id() {
-    # Opaque 24-hex-char rendezvous path derived per (SID, dir, seq)
     sha256_str "ai0-ch:${AI0_SID}:$1:$2" | cut -c1-24
+}
+
+file_size() {
+    wc -c < "$1" | awk '{print $1}'
+}
+
+resolve_path() {
+    case "$1" in
+        /*) printf '%s' "$1" ;;
+        *) printf '%s/%s' "$AI0_CWD" "$1" ;;
+    esac
 }
 
 AI0_ENC_KEY="$(sha256_str "ai0-enc:${AI0_KEY}")"
 AI0_MAC_KEY="$(sha256_str "ai0-mac:${AI0_KEY}")"
 
-# Encrypt file $3 into envelope file $4 for (direction=$1, seq=$2)
 # Wire format: v1:<dir>:<seq>:<iv_hex_32>:<ct_b64_single_line>:<mac_hex_64>
 ai0_seal_file() {
-    _dir="$1"
-    _seq="$2"
-    _in="$3"
-    _out="$4"
-    _iv="$(openssl rand -hex 16)"
-    _hdr="v1:${_dir}:${_seq}:${_iv}:"
-    _body="${AI0_TMP}/seal_body"
+    _sf_dir="$1"
+    _sf_seq="$2"
+    _sf_in="$3"
+    _sf_out="$4"
+    _sf_iv="$(openssl rand -hex 16)"
+    _sf_body="${AI0_TMP}/seal_body"
 
-    printf '%s' "$_hdr" > "$_body"
-    openssl enc -aes-256-cbc -e -a -K "$AI0_ENC_KEY" -iv "$_iv" -in "$_in" | tr -d '\r\n' >> "$_body"
-    _mac="$(openssl dgst -sha256 -hmac "$AI0_MAC_KEY" < "$_body" | awk '{print $NF}')"
-    cat "$_body" > "$_out"
-    printf ':%s\n' "$_mac" >> "$_out"
-    rm -f "$_body"
+    printf 'v1:%s:%s:%s:' "$_sf_dir" "$_sf_seq" "$_sf_iv" > "$_sf_body"
+    openssl enc -aes-256-cbc -e -a -K "$AI0_ENC_KEY" -iv "$_sf_iv" -in "$_sf_in" | tr -d '\r\n' >> "$_sf_body"
+    _sf_mac="$(openssl dgst -sha256 -hmac "$AI0_MAC_KEY" < "$_sf_body" | awk '{print $NF}')"
+    cat "$_sf_body" > "$_sf_out"
+    printf ':%s\n' "$_sf_mac" >> "$_sf_out"
+    rm -f "$_sf_body"
 }
 
-# Verify MAC & decrypt envelope file $3 into plaintext file $4 for expected (dir=$1, seq=$2)
 ai0_open_file() {
-    _exp_dir="$1"
-    _exp_seq="$2"
-    _in="$3"
-    _out="$4"
+    _of_exp_dir="$1"
+    _of_exp_seq="$2"
+    _of_in="$3"
+    _of_out="$4"
 
-    _clean="${AI0_TMP}/open_clean"
-    tr -d '\r\n' < "$_in" > "$_clean"
+    _of_clean="${AI0_TMP}/open_clean"
+    tr -d '\r\n' < "$_of_in" > "$_of_clean"
 
-    # Extract fields without blowing ARG_MAX on large ciphertext
-    _prefix="$(cut -d: -f1-4 "$_clean")"
-    _ver="$(printf '%s' "$_prefix" | cut -d: -f1)"
-    _dir="$(printf '%s' "$_prefix" | cut -d: -f2)"
-    _seq="$(printf '%s' "$_prefix" | cut -d: -f3)"
-    _iv="$(printf '%s' "$_prefix" | cut -d: -f4)"
-    _mac="$(awk -F: '{print $NF}' "$_clean")"
+    _of_prefix="$(cut -d: -f1-4 "$_of_clean")"
+    _of_ver="$(printf '%s' "$_of_prefix" | cut -d: -f1)"
+    _of_dir="$(printf '%s' "$_of_prefix" | cut -d: -f2)"
+    _of_seq="$(printf '%s' "$_of_prefix" | cut -d: -f3)"
+    _of_iv="$(printf '%s' "$_of_prefix" | cut -d: -f4)"
+    _of_mac="$(awk -F: '{print $NF}' "$_of_clean")"
 
-    if [ "$_ver" != "v1" ] || [ "$_dir" != "$_exp_dir" ] || [ "$_seq" != "$_exp_seq" ]; then
-        rm -f "$_clean"
+    if [ "$_of_ver" != "v1" ] || [ "$_of_dir" != "$_of_exp_dir" ] || [ "$_of_seq" != "$_of_exp_seq" ]; then
+        rm -f "$_of_clean"
         return 1
     fi
-    case "$_iv" in
+    case "$_of_iv" in
         [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
-        *) rm -f "$_clean"; return 1 ;;
+        *) rm -f "$_of_clean"; return 1 ;;
     esac
 
-    # Build signed prefix (everything before the final :mac)
-    _signed="${AI0_TMP}/open_signed"
-    awk -F: 'NF==6 { printf "%s:%s:%s:%s:%s", $1, $2, $3, $4, $5 }' "$_clean" > "$_signed"
-    if [ ! -s "$_signed" ]; then
-        rm -f "$_clean" "$_signed"
+    _of_signed="${AI0_TMP}/open_signed"
+    awk -F: 'NF==6 { printf "%s:%s:%s:%s:%s", $1, $2, $3, $4, $5 }' "$_of_clean" > "$_of_signed"
+    if [ ! -s "$_of_signed" ]; then
+        rm -f "$_of_clean" "$_of_signed"
         return 1
     fi
 
-    _calc_mac="$(openssl dgst -sha256 -hmac "$AI0_MAC_KEY" < "$_signed" | awk '{print $NF}')"
-    if [ "$_calc_mac" != "$_mac" ]; then
-        rm -f "$_clean" "$_signed"
+    _of_calc_mac="$(openssl dgst -sha256 -hmac "$AI0_MAC_KEY" < "$_of_signed" | awk '{print $NF}')"
+    if [ "$_of_calc_mac" != "$_of_mac" ]; then
+        rm -f "$_of_clean" "$_of_signed"
         return 1
     fi
 
-    _ct="${AI0_TMP}/open_ct"
-    cut -d: -f5 "$_clean" | fold -w 64 > "$_ct"
-    if ! openssl enc -aes-256-cbc -d -a -K "$AI0_ENC_KEY" -iv "$_iv" -in "$_ct" -out "$_out" 2>/dev/null; then
-        rm -f "$_clean" "$_signed" "$_ct"
+    _of_ct="${AI0_TMP}/open_ct"
+    cut -d: -f5 "$_of_clean" | fold -w 64 > "$_of_ct"
+    if ! openssl enc -aes-256-cbc -d -a -K "$AI0_ENC_KEY" -iv "$_of_iv" -in "$_of_ct" -out "$_of_out" 2>/dev/null; then
+        rm -f "$_of_clean" "$_of_signed" "$_of_ct"
         return 1
     fi
 
-    rm -f "$_clean" "$_signed" "$_ct"
+    rm -f "$_of_clean" "$_of_signed" "$_of_ct"
     return 0
 }
 
 relay_post_file() {
-    _ch="$1"
-    _file="$2"
-    _timeout="${3:-60}"
-    _proto_args=""
+    _rp_ch="$1"
+    _rp_file="$2"
+    _rp_timeout="${3:-60}"
+    _rp_proto=""
     case "$AI0_RELAY" in
-        https://*) _proto_args="--proto =https --tlsv1.2" ;;
+        https://*) _rp_proto="--proto =https --tlsv1.2" ;;
     esac
     # shellcheck disable=SC2086
-    _code="$(curl -sS $_proto_args --max-time "$_timeout" -X POST \
+    _rp_code="$(curl -sS $_rp_proto --max-time "$_rp_timeout" -X POST \
         -H "Content-Type: text/plain" \
-        --data-binary "@${_file}" \
+        --data-binary "@${_rp_file}" \
         -o /dev/null -w '%{http_code}' \
-        "${AI0_RELAY}/${_ch}" 2>/dev/null || echo "000")"
-    [ "$_code" = "200" ] || [ "$_code" = "201" ] || [ "$_code" = "204" ]
+        "${AI0_RELAY}/${_rp_ch}" 2>/dev/null || echo "000")"
+    [ "$_rp_code" = "200" ] || [ "$_rp_code" = "201" ] || [ "$_rp_code" = "204" ]
 }
 
 relay_get_file() {
-    _ch="$1"
-    _file="$2"
-    _timeout="${3:-$AI0_POLL_TIMEOUT}"
-    _proto_args=""
+    _rg_ch="$1"
+    _rg_file="$2"
+    _rg_timeout="${3:-$AI0_POLL_TIMEOUT}"
+    _rg_proto=""
     case "$AI0_RELAY" in
-        https://*) _proto_args="--proto =https --tlsv1.2" ;;
+        https://*) _rg_proto="--proto =https --tlsv1.2" ;;
     esac
-    : > "$_file"
+    : > "$_rg_file"
     # shellcheck disable=SC2086
-    _code="$(curl -sS $_proto_args --max-time "$_timeout" \
-        -o "$_file" -w '%{http_code}' \
-        "${AI0_RELAY}/${_ch}" 2>/dev/null || echo "000")"
-    [ "$_code" = "200" ] && [ -s "$_file" ]
+    _rg_code="$(curl -sS $_rg_proto --max-time "$_rg_timeout" \
+        -o "$_rg_file" -w '%{http_code}' \
+        "${AI0_RELAY}/${_rg_ch}" 2>/dev/null || echo "000")"
+    [ "$_rg_code" = "200" ] && [ -s "$_rg_file" ]
+}
+
+send_frame() {
+    _snd_seq="$1"
+    _snd_cidx="$2"
+    _snd_pt="$3"
+    _snd_max="${4:-6}"
+    _snd_to="${5:-45}"
+    _snd_env="${AI0_TMP}/frame_env"
+    _snd_dir="out-${_snd_seq}"
+    ai0_seal_file "$_snd_dir" "$_snd_cidx" "$_snd_pt" "$_snd_env"
+    _snd_ch="$(channel_id "$_snd_dir" "$_snd_cidx")"
+    _snd_t=0
+    while [ "$_snd_t" -lt "$_snd_max" ]; do
+        if relay_post_file "$_snd_ch" "$_snd_env" "$_snd_to"; then
+            rm -f "$_snd_env"
+            return 0
+        fi
+        _snd_t=$((_snd_t + 1))
+    done
+    rm -f "$_snd_env"
+    return 1
+}
+
+# Recursive descendant killer using subshells so loop vars stay isolated in POSIX sh
+kill_descendants() {
+    _kd_sig="$1"
+    _kd_parent="$2"
+    if command -v pgrep >/dev/null 2>&1; then
+        for _kd_child in $(pgrep -P "$_kd_parent" 2>/dev/null || true); do
+            ( kill_descendants "$_kd_sig" "$_kd_child" )
+            kill "-${_kd_sig}" "$_kd_child" 2>/dev/null || true
+        done
+    fi
+}
+
+kill_child_tree() {
+    _pid="$1"
+    [ -n "$_pid" ] || return 0
+    kill_descendants TERM "$_pid"
+    kill -TERM -- "-${_pid}" 2>/dev/null || true
+    kill -TERM "$_pid" 2>/dev/null || true
+    sleep "$AI0_TICK" 2>/dev/null || sleep 1
+    kill_descendants KILL "$_pid"
+    kill -KILL -- "-${_pid}" 2>/dev/null || true
+    kill -KILL "$_pid" 2>/dev/null || true
+}
+
+prompt_approval() {
+    if [ "$AI0_AUTO" = "1" ]; then
+        return 0
+    fi
+    if [ -r /dev/tty ]; then
+        printf '[ai0] Allow? [y]es / [N]o / [a]lways / [q]uit: ' > /dev/tty
+        IFS= read -r _ans < /dev/tty || _ans="n"
+    else
+        echo "[ai0] error: no /dev/tty for approval (use --auto for non-interactive mode)" >&2
+        _ans="n"
+    fi
+    case "$_ans" in
+        y|Y|yes|YES) return 0 ;;
+        a|A|always|ALWAYS) AI0_AUTO=1; return 0 ;;
+        q|Q|quit|QUIT) return 2 ;;
+        *) return 1 ;;
+    esac
 }
 
 cleanup() {
     _rc=$?
+    if [ -n "$AI0_CHILD_PID" ]; then
+        kill_child_tree "$AI0_CHILD_PID"
+        AI0_CHILD_PID=""
+    fi
     if [ "$AI0_CLOSED" -eq 0 ] && [ "$AI0_SEQ" -gt 0 ]; then
-        # Best-effort disconnect notice if waiting on current seq output
         _bye_pt="${AI0_TMP}/bye_pt"
-        _bye_env="${AI0_TMP}/bye_env"
-        printf 'EXIT=130\nCWD=%s\n---\n[ai0] disconnected by target user\n' "$AI0_CWD" > "$_bye_pt"
-        if ai0_seal_file "out" "$AI0_SEQ" "$_bye_pt" "$_bye_env" 2>/dev/null; then
-            relay_post_file "$(channel_id "out" "$AI0_SEQ")" "$_bye_env" 2 || true
-        fi
+        printf 'TYPE=END\nEXIT=130\nTIMED_OUT=0\nCWD=%s\n---\n[ai0] disconnected by target user\n' "$AI0_CWD" > "$_bye_pt"
+        send_frame "$AI0_SEQ" "$AI0_CHUNK" "$_bye_pt" 1 3 || true
     fi
     rm -rf "$AI0_TMP"
     exit "$_rc"
@@ -238,7 +323,7 @@ _mode_label="APPROVAL (prompt per command)"
 [ "$AI0_AUTO" = "1" ] && _mode_label="AUTO (no confirmation prompt)"
 
 echo "============================================================"
-echo " ai0 — E2EE agent interface active"
+echo " ai0 — E2EE streaming agent interface active"
 echo " Host  : ${AI0_USER}@${AI0_HOST} (${AI0_OS}/${AI0_ARCH})"
 echo " CWD   : ${AI0_CWD}"
 echo " Relay : ${AI0_RELAY}"
@@ -250,6 +335,8 @@ echo "============================================================"
 _hello_pt="${AI0_TMP}/hello_pt"
 _hello_env="${AI0_TMP}/hello_env"
 cat > "$_hello_pt" <<EOF
+PROTO=stream-v1
+FEATURES=stream,timeout,push,pull
 OS=${AI0_OS}
 ARCH=${AI0_ARCH}
 HOST=${AI0_HOST}
@@ -280,7 +367,7 @@ fi
 
 echo "[ai0] Connected! Waiting for commands..."
 
-# --- Step 2: Command loop (seq = 1, 2, ...) ---
+# --- Step 2: Command / Transfer loop (seq = 1, 2, ...) ---
 AI0_SEQ=1
 _idle_start="$(date +%s)"
 
@@ -292,6 +379,7 @@ while :; do
         exit 0
     fi
 
+    AI0_CHUNK=0
     _cmd_ch="$(channel_id "cmd" "$AI0_SEQ")"
     _cmd_env="${AI0_TMP}/cmd_env"
     _cmd_pt="${AI0_TMP}/cmd_pt"
@@ -306,8 +394,171 @@ while :; do
     fi
 
     _idle_start="$(date +%s)"
-    _cmd="$(cat "$_cmd_pt")"
 
+    # Parse optional structured header before first '---' line
+    _action="EXEC"
+    _cmd_timeout="$AI0_DEFAULT_CMD_TIMEOUT"
+    _xfer_path=""
+    _xfer_bytes=""
+    _xfer_sha=""
+    _cmd_body="${AI0_TMP}/cmd_body"
+
+    _sep_line="$(awk '/^---$/ { print NR; exit }' "$_cmd_pt")"
+    if [ -n "$_sep_line" ] && [ "$_sep_line" -gt 1 ]; then
+        _hdr="${AI0_TMP}/cmd_hdr"
+        head -n $((_sep_line - 1)) "$_cmd_pt" > "$_hdr"
+        _h_act="$(awk -F= '/^ACTION=/{print $2; exit}' "$_hdr")"
+        _h_to="$(awk -F= '/^TIMEOUT=/{print $2; exit}' "$_hdr")"
+        _h_path="$(awk '/^PATH=/{sub(/^PATH=/,""); print; exit}' "$_hdr")"
+        _h_bytes="$(awk -F= '/^BYTES=/{print $2; exit}' "$_hdr")"
+        _h_sha="$(awk -F= '/^SHA256=/{print $2; exit}' "$_hdr")"
+        if [ -n "$_h_act" ] || [ -n "$_h_to" ]; then
+            [ -n "$_h_act" ] && _action="$_h_act"
+            case "$_h_to" in
+                ''|*[!0-9]*) ;;
+                *) [ "$_h_to" -gt 0 ] && _cmd_timeout="$_h_to" ;;
+            esac
+            _xfer_path="$_h_path"
+            _xfer_bytes="$_h_bytes"
+            _xfer_sha="$_h_sha"
+            tail -n +$((_sep_line + 1)) "$_cmd_pt" > "$_cmd_body"
+        else
+            cp "$_cmd_pt" "$_cmd_body"
+        fi
+        rm -f "$_hdr"
+    else
+        cp "$_cmd_pt" "$_cmd_body"
+    fi
+
+    # --- Handle PUSH (agent -> target binary file upload) ---
+    if [ "$_action" = "PUSH" ]; then
+        _dest="$(resolve_path "$_xfer_path")"
+        echo ""
+        echo "[ai0 #${AI0_SEQ}] PUSH -> ${_dest} (${_xfer_bytes:-?} bytes, sha256=${_xfer_sha})"
+        _ap_rc=0
+        prompt_approval || _ap_rc=$?
+        if [ "$_ap_rc" -eq 2 ]; then
+            _end_pt="${AI0_TMP}/end_pt"
+            printf 'TYPE=END\nEXIT=130\nTIMED_OUT=0\nCWD=%s\n---\n[ai0] session terminated by user\n' "$AI0_CWD" > "$_end_pt"
+            send_frame "$AI0_SEQ" 0 "$_end_pt" 2 10 || true
+            AI0_CLOSED=1
+            exit 0
+        elif [ "$_ap_rc" -ne 0 ]; then
+            echo "[ai0] Upload rejected."
+            _end_pt="${AI0_TMP}/end_pt"
+            printf 'TYPE=END\nEXIT=126\nTIMED_OUT=0\nCWD=%s\n---\n[ai0] upload rejected by target user\n' "$AI0_CWD" > "$_end_pt"
+            send_frame "$AI0_SEQ" 0 "$_end_pt" 6 45 || true
+            AI0_SEQ=$((AI0_SEQ + 1))
+            continue
+        fi
+
+        # Tell agent we are ready to receive file payload
+        _ready_pt="${AI0_TMP}/ready_pt"
+        printf 'TYPE=READY\n---\n' > "$_ready_pt"
+        if ! send_frame "$AI0_SEQ" 0 "$_ready_pt" 4 30; then
+            echo "[ai0] WARNING: failed to send READY for push #${AI0_SEQ}" >&2
+            AI0_SEQ=$((AI0_SEQ + 1))
+            continue
+        fi
+        AI0_CHUNK=1
+
+        _fdir="file-push-${AI0_SEQ}"
+        _fch="$(channel_id "$_fdir" 0)"
+        _fenv="${AI0_TMP}/push_env"
+        _fraw="${AI0_TMP}/push_raw"
+        _got_file=0
+        _ptries=0
+        while [ "$_ptries" -lt 4 ]; do
+            if relay_get_file "$_fch" "$_fenv" 55; then
+                if ai0_open_file "$_fdir" 0 "$_fenv" "$_fraw"; then
+                    _got_file=1
+                    break
+                fi
+            fi
+            _ptries=$((_ptries + 1))
+        done
+
+        _end_pt="${AI0_TMP}/end_pt"
+        if [ "$_got_file" -ne 1 ]; then
+            printf 'TYPE=END\nEXIT=1\nTIMED_OUT=0\nCWD=%s\n---\n[ai0] failed to receive or decrypt uploaded file\n' "$AI0_CWD" > "$_end_pt"
+        else
+            _got_sha="$(sha256_file "$_fraw")"
+            _got_bytes="$(file_size "$_fraw")"
+            if [ -n "$_xfer_sha" ] && [ "$_got_sha" != "$_xfer_sha" ]; then
+                rm -f "$_fraw"
+                printf 'TYPE=END\nEXIT=1\nTIMED_OUT=0\nCWD=%s\n---\n[ai0] sha256 mismatch: expected=%s got=%s\n' "$AI0_CWD" "$_xfer_sha" "$_got_sha" > "$_end_pt"
+            else
+                _parent_dir="$(dirname "$_dest")"
+                if mkdir -p "$_parent_dir" 2>/dev/null && mv -f "$_fraw" "$_dest" 2>/dev/null; then
+                    echo "[ai0] Saved ${_dest} (${_got_bytes} bytes, sha256=${_got_sha})"
+                    printf 'TYPE=END\nEXIT=0\nTIMED_OUT=0\nCWD=%s\n---\nPUSHED=%s\nBYTES=%s\nSHA256=%s\n' "$AI0_CWD" "$_dest" "$_got_bytes" "$_got_sha" > "$_end_pt"
+                else
+                    rm -f "$_fraw"
+                    printf 'TYPE=END\nEXIT=1\nTIMED_OUT=0\nCWD=%s\n---\n[ai0] failed to write destination %s\n' "$AI0_CWD" "$_dest" > "$_end_pt"
+                fi
+            fi
+        fi
+        rm -f "$_fenv" "$_fraw"
+        send_frame "$AI0_SEQ" "$AI0_CHUNK" "$_end_pt" 6 45 || true
+        AI0_SEQ=$((AI0_SEQ + 1))
+        continue
+    fi
+
+    # --- Handle PULL (target -> agent binary file download) ---
+    if [ "$_action" = "PULL" ]; then
+        _src="$(resolve_path "$_xfer_path")"
+        echo ""
+        echo "[ai0 #${AI0_SEQ}] PULL <- ${_src}"
+        _ap_rc=0
+        prompt_approval || _ap_rc=$?
+        if [ "$_ap_rc" -eq 2 ]; then
+            _end_pt="${AI0_TMP}/end_pt"
+            printf 'TYPE=END\nEXIT=130\nTIMED_OUT=0\nCWD=%s\n---\n[ai0] session terminated by user\n' "$AI0_CWD" > "$_end_pt"
+            send_frame "$AI0_SEQ" 0 "$_end_pt" 2 10 || true
+            AI0_CLOSED=1
+            exit 0
+        elif [ "$_ap_rc" -ne 0 ]; then
+            echo "[ai0] Download rejected."
+            _end_pt="${AI0_TMP}/end_pt"
+            printf 'TYPE=END\nEXIT=126\nTIMED_OUT=0\nCWD=%s\n---\n[ai0] download rejected by target user\n' "$AI0_CWD" > "$_end_pt"
+            send_frame "$AI0_SEQ" 0 "$_end_pt" 6 45 || true
+            AI0_SEQ=$((AI0_SEQ + 1))
+            continue
+        fi
+
+        if [ ! -f "$_src" ] || [ ! -r "$_src" ]; then
+            _end_pt="${AI0_TMP}/end_pt"
+            printf 'TYPE=END\nEXIT=1\nTIMED_OUT=0\nCWD=%s\n---\n[ai0] file not readable: %s\n' "$AI0_CWD" "$_src" > "$_end_pt"
+            send_frame "$AI0_SEQ" 0 "$_end_pt" 6 45 || true
+            AI0_SEQ=$((AI0_SEQ + 1))
+            continue
+        fi
+
+        _src_bytes="$(file_size "$_src")"
+        _src_sha="$(sha256_file "$_src")"
+        _meta_pt="${AI0_TMP}/meta_pt"
+        printf 'TYPE=FILE\nBYTES=%s\nSHA256=%s\nCWD=%s\n---\n' "$_src_bytes" "$_src_sha" "$AI0_CWD" > "$_meta_pt"
+        if send_frame "$AI0_SEQ" 0 "$_meta_pt" 4 30; then
+            _fdir="file-pull-${AI0_SEQ}"
+            _fch="$(channel_id "$_fdir" 0)"
+            _fenv="${AI0_TMP}/pull_env"
+            ai0_seal_file "$_fdir" 0 "$_src" "$_fenv"
+            _st=0
+            while [ "$_st" -lt 6 ]; do
+                if relay_post_file "$_fch" "$_fenv" 120; then
+                    echo "[ai0] Sent ${_src} (${_src_bytes} bytes, sha256=${_src_sha})"
+                    break
+                fi
+                _st=$((_st + 1))
+            done
+            rm -f "$_fenv"
+        fi
+        AI0_SEQ=$((AI0_SEQ + 1))
+        continue
+    fi
+
+    # --- Handle EXEC (shell command with live streaming & timeout) ---
+    _cmd="$(cat "$_cmd_body")"
     if [ "$_cmd" = "__AI0_CLOSE__" ]; then
         echo "[ai0] Session closed cleanly by agent."
         AI0_CLOSED=1
@@ -315,83 +566,131 @@ while :; do
     fi
 
     echo ""
-    echo "[ai0 #${AI0_SEQ}] (${AI0_CWD}) \$ ${_cmd}"
+    echo "[ai0 #${AI0_SEQ}] (${AI0_CWD}) (timeout=${_cmd_timeout}s) \$ ${_cmd}"
 
     _run_it=1
-    if [ "$AI0_AUTO" != "1" ]; then
-        if [ -r /dev/tty ]; then
-            printf '[ai0] Run command? [y]es / [N]o / [a]lways / [q]uit: ' > /dev/tty
-            IFS= read -r _ans < /dev/tty || _ans="n"
-        else
-            echo "[ai0] error: no /dev/tty for approval (use --auto for non-interactive mode)" >&2
-            _ans="n"
-        fi
-        case "$_ans" in
-            y|Y|yes|YES) _run_it=1 ;;
-            a|A|always|ALWAYS) AI0_AUTO=1; _run_it=1 ;;
-            q|Q|quit|QUIT)
-                _out_pt="${AI0_TMP}/out_pt"
-                _out_env="${AI0_TMP}/out_env"
-                printf 'EXIT=130\nCWD=%s\n---\n[ai0] session terminated by user\n' "$AI0_CWD" > "$_out_pt"
-                ai0_seal_file "out" "$AI0_SEQ" "$_out_pt" "$_out_env"
-                relay_post_file "$(channel_id "out" "$AI0_SEQ")" "$_out_env" 10 || true
-                echo "[ai0] Disconnected by user."
-                AI0_CLOSED=1
-                exit 0
-                ;;
-            *) _run_it=0 ;;
-        esac
+    _ap_rc=0
+    prompt_approval || _ap_rc=$?
+    if [ "$_ap_rc" -eq 2 ]; then
+        _end_pt="${AI0_TMP}/end_pt"
+        printf 'TYPE=END\nEXIT=130\nTIMED_OUT=0\nCWD=%s\n---\n[ai0] session terminated by user\n' "$AI0_CWD" > "$_end_pt"
+        send_frame "$AI0_SEQ" 0 "$_end_pt" 2 10 || true
+        echo "[ai0] Disconnected by user."
+        AI0_CLOSED=1
+        exit 0
+    elif [ "$_ap_rc" -ne 0 ]; then
+        _run_it=0
     fi
 
     _out_raw="${AI0_TMP}/out_raw"
-    _out_pt="${AI0_TMP}/out_pt"
-    _out_env="${AI0_TMP}/out_env"
+    _chunk_data="${AI0_TMP}/chunk_data"
+    _frame_pt="${AI0_TMP}/frame_pt"
     _pwd_file="${AI0_TMP}/next_cwd"
     _rc_file="${AI0_TMP}/cmd_rc"
-    rm -f "$_out_raw" "$_pwd_file" "$_rc_file"
+    _run_script="${AI0_TMP}/run_cmd.sh"
+    : > "$_out_raw"
+    rm -f "$_pwd_file" "$_rc_file" "$_chunk_data" "$_frame_pt" "$_run_script"
+
+    _rc=0
+    _timed_out=0
+    _sent_bytes=0
 
     if [ "$_run_it" -eq 1 ]; then
-        # Execute command in subshell preserving cwd on completion, streaming live to terminal
         _run_shell="/bin/sh"
         command -v bash >/dev/null 2>&1 && _run_shell="bash"
-        (
-            cd "$AI0_CWD" 2>/dev/null || true
-            set +e
-            "$_run_shell" -c "${_cmd}
-__ai0_rc=\$?
-pwd > \"\$1\"
-exit \$__ai0_rc" _ "$_pwd_file"
-            printf '%d' "$?" > "$_rc_file"
-        ) 2>&1 | tee "$_out_raw"
-        _rc="$(cat "$_rc_file" 2>/dev/null || echo 1)"
-        if [ -s "$_pwd_file" ]; then
-            _next_cwd="$(cat "$_pwd_file")"
-            [ -d "$_next_cwd" ] && AI0_CWD="$_next_cwd"
+
+        {
+            printf 'cd %s 2>/dev/null || true\n' "'$(printf '%s' "$AI0_CWD" | sed "s/'/'\\\\''/g")'"
+            cat "$_cmd_body"
+            printf '\n__ai0_rc=$?\n'
+            printf 'pwd > %s\n' "'$(printf '%s' "$_pwd_file" | sed "s/'/'\\\\''/g")'"
+            printf 'printf "%%d" "$__ai0_rc" > %s\n' "'$(printf '%s' "$_rc_file" | sed "s/'/'\\\\''/g")'"
+            printf 'exit "$__ai0_rc"\n'
+        } > "$_run_script"
+
+        if command -v setsid >/dev/null 2>&1; then
+            setsid "$_run_shell" "$_run_script" > "$_out_raw" 2>&1 < /dev/null &
+        else
+            "$_run_shell" "$_run_script" > "$_out_raw" 2>&1 < /dev/null &
+        fi
+        AI0_CHILD_PID=$!
+
+        _cmd_start="$(date +%s)"
+        _last_flush="$_cmd_start"
+
+        while kill -0 "$AI0_CHILD_PID" 2>/dev/null; do
+            sleep "$AI0_TICK" 2>/dev/null || sleep 1
+
+            _cur_size="$(file_size "$_out_raw")"
+            _now_t="$(date +%s)"
+            _delta=$((_cur_size - _sent_bytes))
+
+            if [ "$_delta" -gt 0 ] && { [ $((_now_t - _last_flush)) -ge 1 ] || [ "$_delta" -ge "$AI0_FLUSH_BYTES" ]; }; then
+                tail -c +$((_sent_bytes + 1)) "$_out_raw" | head -c "$_delta" > "$_chunk_data"
+                _actual="$(file_size "$_chunk_data")"
+                if [ "$_actual" -gt 0 ]; then
+                    printf 'TYPE=CHUNK\n---\n' > "$_frame_pt"
+                    cat "$_chunk_data" >> "$_frame_pt"
+                    # Short bounded send (1 try x 8s) so timeout enforcement stays tight;
+                    # if a mid-stream send fails, unsent bytes flush on next tick or END frame.
+                    if send_frame "$AI0_SEQ" "$AI0_CHUNK" "$_frame_pt" 1 8; then
+                        cat "$_chunk_data"
+                        AI0_CHUNK=$((AI0_CHUNK + 1))
+                        _sent_bytes=$((_sent_bytes + _actual))
+                        _last_flush="$_now_t"
+                    fi
+                fi
+            fi
+
+            _now_t="$(date +%s)"
+            if [ $((_now_t - _cmd_start)) -ge "$_cmd_timeout" ]; then
+                _timed_out=1
+                _rc=124
+                kill_child_tree "$AI0_CHILD_PID"
+                break
+            fi
+        done
+
+        set +e
+        wait "$AI0_CHILD_PID" 2>/dev/null
+        _wait_rc=$?
+        set -e
+        AI0_CHILD_PID=""
+
+        if [ "$_timed_out" -eq 0 ]; then
+            if [ -s "$_rc_file" ]; then
+                _rc="$(cat "$_rc_file")"
+            else
+                _rc="$_wait_rc"
+            fi
+            if [ -s "$_pwd_file" ]; then
+                _next_cwd="$(cat "$_pwd_file")"
+                [ -d "$_next_cwd" ] && AI0_CWD="$_next_cwd"
+            fi
+        fi
+
+        _final_size="$(file_size "$_out_raw")"
+        _rem=$((_final_size - _sent_bytes))
+        : > "$_chunk_data"
+        if [ "$_rem" -gt 0 ]; then
+            tail -c +$((_sent_bytes + 1)) "$_out_raw" > "$_chunk_data"
+            cat "$_chunk_data"
+        fi
+        if [ "$_timed_out" -eq 1 ]; then
+            echo "[ai0] Command timed out after ${_cmd_timeout}s."
+            printf '\n[ai0] command timed out after %ss\n' "$_cmd_timeout" >> "$_chunk_data"
         fi
     else
         echo "[ai0] Command rejected."
-        printf '[ai0] command rejected by target user\n' > "$_out_raw"
+        printf '[ai0] command rejected by target user\n' > "$_chunk_data"
         _rc=126
     fi
 
-    printf 'EXIT=%s\nCWD=%s\n---\n' "$_rc" "$AI0_CWD" > "$_out_pt"
-    cat "$_out_raw" >> "$_out_pt"
+    printf 'TYPE=END\nEXIT=%s\nTIMED_OUT=%s\nCWD=%s\n---\n' "$_rc" "$_timed_out" "$AI0_CWD" > "$_frame_pt"
+    cat "$_chunk_data" >> "$_frame_pt"
 
-    ai0_seal_file "out" "$AI0_SEQ" "$_out_pt" "$_out_env"
-    _out_ch="$(channel_id "out" "$AI0_SEQ")"
-
-    _sent=0
-    _send_tries=0
-    while [ "$_send_tries" -lt 6 ]; do
-        if relay_post_file "$_out_ch" "$_out_env" 45; then
-            _sent=1
-            break
-        fi
-        _send_tries=$((_send_tries + 1))
-    done
-
-    if [ "$_sent" -ne 1 ]; then
-        echo "[ai0] WARNING: failed to deliver result for seq #${AI0_SEQ}" >&2
+    if ! send_frame "$AI0_SEQ" "$AI0_CHUNK" "$_frame_pt" 6 45; then
+        echo "[ai0] WARNING: failed to deliver final result for seq #${AI0_SEQ}" >&2
     fi
 
     AI0_SEQ=$((AI0_SEQ + 1))

@@ -4,13 +4,13 @@ description: >-
   Connect to a remote target computer over an end-to-end encrypted, zero-account
   HTTPS rendezvous relay (`ppng.io` or custom Piping Server) when the user runs
   a single `curl` / PowerShell one-liner on that machine. Use when the user asks
-  to summon the agent onto another PC, run commands on a remote host without SSH,
-  or start/manage an `ai0` remote shell session.
+  to summon the agent onto another PC, run commands or transfer files on a remote
+  host without SSH, or start/manage an `ai0` remote shell session.
 ---
 
-# ai0 — Remote Agent Shell Interface
+# ai0 — Remote Agent Shell & File Interface
 
-`ai0` lets any AI agent run commands on a user-authorized remote computer (Linux, macOS, or Windows) with **zero accounts, zero server setup, and zero compiled binaries**. All commands and outputs are encrypted end-to-end (AES-256-CBC + HMAC-SHA256 Encrypt-then-MAC with per-sequence opaque channel IDs).
+`ai0` lets any AI agent run commands and transfer files on a user-authorized remote computer (Linux, macOS, or Windows) with **zero accounts, zero server setup, and zero compiled binaries**. All traffic is end-to-end encrypted (AES-256-CBC + HMAC-SHA256 Encrypt-then-MAC with opaque per-frame channel IDs), with **live chunked output streaming**, **target-enforced timeouts**, and **SHA-256-verified binary `push` / `pull`**.
 
 ## Helper Script
 
@@ -20,58 +20,65 @@ All protocol and crypto details are encapsulated in [scripts/ai0-agent.sh](./scr
 
 ### 1. Start a session (`init`)
 
-Run `init` to generate a fresh 128-bit session ID (`SID`), 256-bit key (`KEY`), and a private `0600` state file in `/tmp`:
-
 ```sh
 sh ./scripts/ai0-agent.sh init --repo erayarslan/ai0
 ```
 
 *(Pass `--relay https://...` if the user wants a self-hosted Piping Server instead of the default `https://ppng.io`.)*
 
-Give the user the printed copy-paste one-liner for their target OS (Linux/macOS or Windows PowerShell). Do **not** log or commit the state file.
+Give the user the printed copy-paste one-liner for their target OS (Linux/macOS or Windows PowerShell). Do **not** log or commit the `0600` state file.
 
 ### 2. Wait for the target PC to connect (`wait`)
-
-Start `wait` immediately (in the background or with a sufficient timeout) while the user runs the one-liner on the target PC:
 
 ```sh
 sh ./scripts/ai0-agent.sh wait <STATE_FILE> 300
 ```
 
-When the user connects, `wait` verifies the encrypted handshake and prints the target's `OS`, `ARCH`, `HOST`, `USER`, `CWD`, `SHELL`, and `MODE` (`approval` or `auto`).
+Prints `CONNECTED=1`, `PROTO`, `FEATURES`, `OS`, `ARCH`, `HOST`, `USER`, `CWD`, `SHELL`, and `MODE` (`approval` or `auto`).
 
 ### 3. Run commands on the target PC (`exec`)
-
-Once connected, execute commands sequentially using `<STATE_FILE>`:
 
 ```sh
 sh ./scripts/ai0-agent.sh exec <STATE_FILE> "<command>" [timeout_sec]
 ```
 
-- Output format:
+- **Live streaming output**: `stdout` + `stderr` stream to the agent as chunks arrive (flush ~1 s or 32 KiB; fast commands arrive in 1 packet), followed by:
   ```text
-  EXIT=<exit_code>
-  CWD=<current_working_directory>
+  <live streamed stdout + stderr>
   ---
-  <stdout + stderr>
+  EXIT=<exit_code>
+  TIMED_OUT=<0|1>
+  CWD=<current_working_directory>
+  CHUNKS=<frame_count>
   ```
-- Working directory (`CWD`) persists across commands (`cd /path` carries over).
-- Match command syntax to the target `OS`/`SHELL` reported during `wait` (POSIX/bash on Linux/macOS; PowerShell on Windows).
-- Run commands **one at a time** per session (channels are strictly ordered by sequence number to prevent replay/reordering).
-- If the target user rejects a command in approval mode, `EXIT=126` is returned — respect their decision and ask before retrying.
+- **Target-enforced timeouts**: `timeout_sec` (default `60`) is enforced on the target PC. Hung/infinite commands (`tail -f`, `ping`) have their full process tree killed cleanly, delivering all partial output + `EXIT=124` + `TIMED_OUT=1` without desyncing the session.
+- **Persistent working directory**: `CWD` persists across commands (`cd /path` carries over). Environment variables do not persist across turns.
+- **Resilient sequencing**: Sequence state advances immediately upon command delivery, so even an aborted agent wait stays synced for subsequent calls.
+- Match command syntax to the target `OS`/`SHELL` reported during `wait`. Run operations sequentially (one at a time per session).
 
-### 4. Close the session (`close`)
+### 4. Transfer files (`push` / `pull`)
 
-Always close the session when finished (or when the user asks to disconnect):
+Binary-safe, end-to-end encrypted, SHA-256-verified file transfers (relative remote paths resolve against the target's current `CWD`; both respect target approval mode):
+
+```sh
+# Upload local file -> target PC
+sh ./scripts/ai0-agent.sh push <STATE_FILE> <local_file> <remote_path> [timeout_sec]
+
+# Download target PC file -> local file
+sh ./scripts/ai0-agent.sh pull <STATE_FILE> <remote_path> <local_file> [timeout_sec]
+```
+
+### 5. Close the session (`close`)
+
+Always close the session when finished:
 
 ```sh
 sh ./scripts/ai0-agent.sh close <STATE_FILE>
 ```
 
-This sends an authenticated `__AI0_CLOSE__` signal to terminate the target runner cleanly and deletes `<STATE_FILE>`.
-
 ## Safety Guidelines
 
 - **Never run destructive or irreversible commands** (`rm -rf`, disk formatting, firewall lockouts, reboot/shutdown, credential exfiltration) without explicit user confirmation in chat first.
-- Keep commands concise, non-interactive (avoid pagers like `less` or interactive editors like `vim`), and bounded in output size.
-- If `exec` reports `EXIT=130` (`disconnected by target user`), stop sending commands and report the disconnect to the user.
+- Avoid full-screen TUI programs (`vim`, `less`, `htop`); for streaming logs or pings, choose an explicit `timeout_sec` (e.g. `10`).
+- If `exec`/`push`/`pull` reports `EXIT=126`, the target user rejected the action — respect it and ask before retrying.
+- If `EXIT=130` is reported (`disconnected by target user`), stop sending commands and report the disconnect.

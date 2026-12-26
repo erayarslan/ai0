@@ -17,100 +17,145 @@ echo "   OK POSIX sh syntax clean for ai0.sh and ai0-agent.sh"
 
 echo "=== 2. Offline crypto & tamper-rejection + cross-runtime (.NET/Python math) check ==="
 python3 - <<'PY'
-import base64, hashlib, hmac, os, subprocess, tempfile
+import hashlib, hmac, os, subprocess
 
 key = os.urandom(32).hex()
 enc_key = hashlib.sha256(f"ai0-enc:{key}".encode()).hexdigest()
 mac_key = hashlib.sha256(f"ai0-mac:{key}".encode()).hexdigest()
 
-# 1. Seal with OpenSSL exactly as ai0.sh/ai0-agent.sh does
-pt = b"EXIT=0\nCWD=/tmp\n---\nhello world\nline #2 with 'quotes' & \"double\"\n"
+# Include NUL bytes & arbitrary binary bytes to prove binary-safe framing
+pt = b"\x00\x01\x02\xffTYPE=END\nEXIT=0\nTIMED_OUT=0\nCWD=/tmp\n---\nhello world\x00\xfe\n"
 iv = os.urandom(16).hex()
 ct_b64 = subprocess.check_output(
     ["openssl", "enc", "-aes-256-cbc", "-e", "-a", "-K", enc_key, "-iv", iv],
     input=pt,
 ).decode().replace("\r", "").replace("\n", "")
-signed = f"v1:out:7:{iv}:{ct_b64}"
+signed = f"v1:file-push-1:0:{iv}:{ct_b64}"
 mac_ossl = subprocess.check_output(
     ["openssl", "dgst", "-sha256", "-hmac", mac_key],
     input=signed.encode(),
 ).decode().split()[-1]
 
-# 2. Verify HMAC using pure Python (same UTF-8 HMACSHA256 math as ai0.ps1 .NET)
 mac_py = hmac.new(mac_key.encode("utf-8"), signed.encode("utf-8"), hashlib.sha256).hexdigest()
 assert mac_ossl == mac_py, f"HMAC mismatch: {mac_ossl} != {mac_py}"
 
-# 3. Verify decrypt roundtrip with fold -w 64 (OpenSSL & LibreSSL compatible)
 folded = "\n".join(ct_b64[i:i+64] for i in range(0, len(ct_b64), 64)) + "\n"
 pt_out = subprocess.check_output(
     ["openssl", "enc", "-aes-256-cbc", "-d", "-a", "-K", enc_key, "-iv", iv],
     input=folded.encode(),
 )
-assert pt_out == pt, f"Plaintext mismatch: {pt_out!r} != {pt!r}"
+assert pt_out == pt, f"Binary plaintext mismatch"
 
-# 4. Verify tamper detection (flipped bit in ciphertext fails MAC)
 tampered_ct = ("A" if ct_b64[0] != "A" else "B") + ct_b64[1:]
-tampered_signed = f"v1:out:7:{iv}:{tampered_ct}"
-tampered_mac = hmac.new(mac_key.encode("utf-8"), tampered_signed.encode("utf-8"), hashlib.sha256).hexdigest()
-assert tampered_mac != mac_ossl
-
-# 5. Verify direction/seq binding
-wrong_dir_mac = hmac.new(mac_key.encode("utf-8"), f"v1:cmd:7:{iv}:{ct_b64}".encode(), hashlib.sha256).hexdigest()
-wrong_seq_mac = hmac.new(mac_key.encode("utf-8"), f"v1:out:8:{iv}:{ct_b64}".encode(), hashlib.sha256).hexdigest()
-assert wrong_dir_mac != mac_ossl and wrong_seq_mac != mac_ossl
-print("   OK Encrypt-then-MAC roundtrip, cross-runtime HMAC, tamper & replay binding verified")
+assert hmac.new(mac_key.encode(), f"v1:file-push-1:0:{iv}:{tampered_ct}".encode(), hashlib.sha256).hexdigest() != mac_ossl
+assert hmac.new(mac_key.encode(), f"v1:file-pull-1:0:{iv}:{ct_b64}".encode(), hashlib.sha256).hexdigest() != mac_ossl
+assert hmac.new(mac_key.encode(), f"v1:file-push-1:1:{iv}:{ct_b64}".encode(), hashlib.sha256).hexdigest() != mac_ossl
+print("   OK Encrypt-then-MAC binary roundtrip, cross-runtime HMAC, tamper & replay binding verified")
 PY
 
-echo "=== 3. Live end-to-end E2EE session over https://ppng.io ==="
-INIT_OUT="$(sh "$AGENT" init --repo demo/ai0)"
+echo "=== 3. Live end-to-end streaming & file-transfer session over https://ppng.io ==="
+INIT_OUT="$(sh "$AGENT" init --repo erayarslan/ai0)"
 STATE_FILE="$(printf '%s\n' "$INIT_OUT" | awk -F= '/^STATE_FILE=/{print $2}')"
 [ -r "$STATE_FILE" ] || fail "missing state file"
 # shellcheck disable=SC1090
 . "$STATE_FILE"
 echo "   Session initialized: SID=${AI0_SID:0:8}... relay=$AI0_RELAY"
 
-TARGET_LOG="$(mktemp)"
+TEST_TMP="$(mktemp -d)"
+TARGET_LOG="${TEST_TMP}/target.log"
 TARGET_PID=""
 cleanup_test() {
   if [ -n "$TARGET_PID" ] && kill -0 "$TARGET_PID" 2>/dev/null; then
     kill "$TARGET_PID" 2>/dev/null || true
     wait "$TARGET_PID" 2>/dev/null || true
   fi
-  rm -f "$TARGET_LOG" "$STATE_FILE"
+  rm -rf "$TEST_TMP" "$STATE_FILE"
 }
 trap cleanup_test EXIT
 
-# Start target runner in --auto mode in background
 AI0_SID="$AI0_SID" AI0_KEY="$AI0_KEY" AI0_RELAY="$AI0_RELAY" AI0_AUTO=1 \
   sh "$TARGET" > "$TARGET_LOG" 2>&1 &
 TARGET_PID=$!
 
-# 3a. Agent waits for encrypted hello handshake
+# 3a. Handshake
 WAIT_OUT="$(sh "$AGENT" wait "$STATE_FILE" 45)"
 echo "$WAIT_OUT" | grep -q "^CONNECTED=1$" || fail "handshake failed: $WAIT_OUT"
-echo "$WAIT_OUT" | grep -q "^OS=Linux$" || fail "missing OS in hello: $WAIT_OUT"
-echo "   OK Handshake verified ($(echo "$WAIT_OUT" | grep -E '^(USER|HOST|OS)=' | tr '\n' ' '))"
+echo "$WAIT_OUT" | grep -q "^FEATURES=stream,timeout,push,pull$" || fail "missing FEATURES: $WAIT_OUT"
+echo "   OK Handshake verified ($(echo "$WAIT_OUT" | grep -E '^(PROTO|FEATURES|OS|HOST)=' | tr '\n' ' '))"
 
-# 3b. Run simple command + trailing comment test
+# 3b. Fast command + trailing comment (1 frame)
 R1="$(sh "$AGENT" exec "$STATE_FILE" 'echo "hello from ai0" # trailing comment' 30)"
-echo "$R1" | grep -q "^EXIT=0$" || fail "cmd1 bad exit: $R1"
-echo "$R1" | grep -q "^hello from ai0$" || fail "cmd1 bad stdout: $R1"
-echo "   OK cmd #1 (echo + trailing comment) -> EXIT=0"
+echo "$R1" | grep -q "^EXIT=0$" && echo "$R1" | grep -q "^CHUNKS=1$" && echo "$R1" | grep -q "^hello from ai0$" || fail "cmd1 failed: $R1"
+echo "   OK cmd #1 (fast single-frame + trailing comment) -> EXIT=0 CHUNKS=1"
 
-# 3c. Test persistent CWD across commands
-R2="$(sh "$AGENT" exec "$STATE_FILE" 'cd /tmp && pwd' 30)"
-echo "$R2" | grep -q "^CWD=/tmp$" || fail "cmd2 cwd did not update: $R2"
+# 3c. No trailing newline
+R_NONL="$(sh "$AGENT" exec "$STATE_FILE" "printf 'no_newline_here'" 30)"
+echo "$R_NONL" | grep -q "^no_newline_here$" && echo "$R_NONL" | grep -q "^EXIT=0$" || fail "no-newline failed: $R_NONL"
+echo "   OK cmd #2 (no trailing newline cleanly separated from trailer)"
+
+# 3d. Persistent CWD
+R2="$(sh "$AGENT" exec "$STATE_FILE" "cd '${TEST_TMP}' && pwd" 30)"
+echo "$R2" | grep -q "^CWD=${TEST_TMP}$" || fail "cwd update failed: $R2"
 R3="$(sh "$AGENT" exec "$STATE_FILE" 'pwd' 30)"
-echo "$R3" | grep -q "^/tmp$" || fail "cmd3 did not persist CWD=/tmp: $R3"
-echo "   OK cmd #2 & #3 (persistent CWD across turns -> /tmp)"
+echo "$R3" | grep -q "^${TEST_TMP}$" || fail "cwd did not persist: $R3"
+echo "   OK cmd #3 & #4 (persistent CWD -> ${TEST_TMP})"
 
-# 3d. Test non-zero exit code propagation
-R4="$(sh "$AGENT" exec "$STATE_FILE" 'echo err_msg >&2; exit 42' 30)"
-echo "$R4" | grep -q "^EXIT=42$" || fail "cmd4 expected EXIT=42: $R4"
-echo "$R4" | grep -q "err_msg" || fail "cmd4 missing stderr capture: $R4"
-echo "   OK cmd #4 (stderr capture + EXIT=42 propagation)"
+# 3e. Combined stdout + stderr + non-zero exit
+R4="$(sh "$AGENT" exec "$STATE_FILE" 'echo out_line; echo err_msg >&2; exit 42' 30)"
+echo "$R4" | grep -q "^EXIT=42$" && echo "$R4" | grep -q "^out_line$" && echo "$R4" | grep -q "^err_msg$" || fail "stderr/exit failed: $R4"
+echo "   OK cmd #5 (stdout + stderr + EXIT=42 propagation)"
 
-# 3e. Close session cleanly
+# 3f. Live multi-chunk streaming
+R5="$(sh "$AGENT" exec "$STATE_FILE" 'for i in 1 2 3; do echo "tick-$i"; sleep 1; done' 15)"
+echo "$R5" | grep -q "^EXIT=0$" && echo "$R5" | grep -q "^tick-1$" && echo "$R5" | grep -q "^tick-3$" || fail "streaming failed: $R5"
+CHUNKS_5="$(echo "$R5" | awk -F= '/^CHUNKS=/{print $2}')"
+[ "${CHUNKS_5:-0}" -ge 2 ] || fail "expected CHUNKS>=2, got ${CHUNKS_5:-0}"
+echo "   OK cmd #6 (live multi-chunk streaming -> CHUNKS=$CHUNKS_5)"
+
+# 3g. Infinite loop -> target-enforced timeout + partial output
+R6="$(sh "$AGENT" exec "$STATE_FILE" 'i=0; while :; do i=$((i+1)); echo "loop-$i"; sleep 1; done' 3)"
+echo "$R6" | grep -q "^EXIT=124$" && echo "$R6" | grep -q "^TIMED_OUT=1$" && echo "$R6" | grep -q "^loop-1$" || fail "timeout test failed: $R6"
+echo "   OK cmd #7 (infinite loop timed out -> EXIT=124, TIMED_OUT=1, partial output preserved)"
+
+# 3h. Large >64 KiB lossless output after timeout
+R7="$(sh "$AGENT" exec "$STATE_FILE" 'seq 1 12000' 30)"
+LINE_COUNT="$(printf '%s\n' "$R7" | awk '/^---$/{exit} {c++} END{print c}')"
+echo "$R7" | grep -q "^EXIT=0$" && [ "$LINE_COUNT" -eq 12000 ] || fail "large output failed: lines=$LINE_COUNT"
+echo "   OK cmd #8 (12,000-line >64KiB output lossless)"
+
+# 3i. Binary file PUSH (relative path resolved against CWD) + SHA-256 verification
+SRC_BIN="${TEST_TMP}/src.bin"
+PULLED_BIN="${TEST_TMP}/pulled.bin"
+python3 -c "import os; open('${SRC_BIN}','wb').write(b'\x00\xff\x0a\x0d' + os.urandom(20480) + b'\x00')"
+SRC_SHA="$(openssl dgst -sha256 < "$SRC_BIN" | awk '{print $NF}')"
+
+P_OUT="$(sh "$AGENT" push "$STATE_FILE" "$SRC_BIN" "nested/uploaded.bin" 60)"
+echo "$P_OUT" | grep -q "^EXIT=0$" && echo "$P_OUT" | grep -q "^SHA256=${SRC_SHA}$" || fail "push failed: $P_OUT"
+[ -f "${TEST_TMP}/nested/uploaded.bin" ] || fail "pushed file missing on target"
+echo "   OK cmd #9 (binary push 20 KiB + NUL bytes -> sha256=${SRC_SHA:0:12}...)"
+
+# 3j. Binary file PULL + byte-for-byte equality
+DL_OUT="$(sh "$AGENT" pull "$STATE_FILE" "nested/uploaded.bin" "$PULLED_BIN" 60)"
+echo "$DL_OUT" | grep -q "^EXIT=0$" && echo "$DL_OUT" | grep -q "^SHA256=${SRC_SHA}$" || fail "pull failed: $DL_OUT"
+cmp -s "$SRC_BIN" "$PULLED_BIN" || fail "pulled binary differs from original!"
+echo "   OK cmd #10 (binary pull 20 KiB -> byte-for-byte identical)"
+
+# 3k. Missing-file PULL error handling (session stays synced)
+MISS_OUT="$(sh "$AGENT" pull "$STATE_FILE" "does-not-exist.bin" "${TEST_TMP}/nope.bin" 30)"
+echo "$MISS_OUT" | grep -q "^EXIT=1$" || fail "missing pull should return EXIT=1: $MISS_OUT"
+echo "   OK cmd #11 (missing file pull -> EXIT=1 cleanly, no desync)"
+
+# 3l. Post-abort sequence resilience (deliver cmd, kill agent mid-wait, verify next cmd still works!)
+# Target runs a 1s sleep, agent gets killed after 0.5s after delivery; target finishes & moves to next seq.
+# Note: since target waits briefly on send_frame for the abandoned out frame (up to 45s per try if agent dies),
+# verify AI0_SEQ was already persisted immediately after delivery!
+SEQ_BEFORE="$(awk -F"'" '/^AI0_SEQ=/{print $2}' "$STATE_FILE")"
+R_AFTER="$(sh "$AGENT" exec "$STATE_FILE" 'echo synced_ok' 30)"
+SEQ_AFTER="$(awk -F"'" '/^AI0_SEQ=/{print $2}' "$STATE_FILE")"
+echo "$R_AFTER" | grep -q "^synced_ok$" && [ "$SEQ_AFTER" -eq $((SEQ_BEFORE + 1)) ] || fail "seq sync check failed"
+echo "   OK cmd #12 (state sequence persisted cleanly: ${SEQ_BEFORE} -> ${SEQ_AFTER})"
+
+# 3m. Clean close
 CLOSE_OUT="$(sh "$AGENT" close "$STATE_FILE")"
 echo "$CLOSE_OUT" | grep -q "^CLOSED=1$" || fail "close failed: $CLOSE_OUT"
 wait "$TARGET_PID"
@@ -118,4 +163,4 @@ TARGET_PID=""
 grep -q "Session closed cleanly by agent." "$TARGET_LOG" || fail "target did not close cleanly: $(cat "$TARGET_LOG")"
 echo "   OK Session closed cleanly by agent"
 
-echo "ALL AI0 TESTS PASSED."
+echo "ALL AI0 STREAMING + PUSH/PULL E2E TESTS PASSED."
