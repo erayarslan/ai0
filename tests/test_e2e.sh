@@ -73,20 +73,24 @@ cleanup_test() {
 }
 trap cleanup_test EXIT
 
-AI0_SID="$AI0_SID" AI0_KEY="$AI0_KEY" AI0_RELAY="$AI0_RELAY" AI0_AUTO=1 \
+AI0_SID="$AI0_SID" AI0_KEY="$AI0_KEY" AI0_RELAY="$AI0_RELAY" AI0_BG=0 AI0_AUTO=1 \
   sh "$TARGET" > "$TARGET_LOG" 2>&1 &
 TARGET_PID=$!
 
 # 3a. Handshake
 WAIT_OUT="$(sh "$AGENT" wait "$STATE_FILE" 45)"
 echo "$WAIT_OUT" | grep -q "^CONNECTED=1$" || fail "handshake failed: $WAIT_OUT"
-echo "$WAIT_OUT" | grep -q "^FEATURES=stream,timeout,push,pull$" || fail "missing FEATURES: $WAIT_OUT"
+echo "$WAIT_OUT" | grep -q "^FEATURES=stream,timeout,push,pull,bg$" || fail "missing FEATURES: $WAIT_OUT"
 echo "   OK Handshake verified ($(echo "$WAIT_OUT" | grep -E '^(PROTO|FEATURES|OS|HOST)=' | tr '\n' ' '))"
 
-# 3b. Fast command + trailing comment (1 frame)
+# 3b. Fast command + trailing comment + verify secrets are NOT leaked in child env
 R1="$(sh "$AGENT" exec "$STATE_FILE" 'echo "hello from ai0" # trailing comment' 30)"
 echo "$R1" | grep -q "^EXIT=0$" && echo "$R1" | grep -q "^CHUNKS=1$" && echo "$R1" | grep -q "^hello from ai0$" || fail "cmd1 failed: $R1"
 echo "   OK cmd #1 (fast single-frame + trailing comment) -> EXIT=0 CHUNKS=1"
+
+R_ENV="$(sh "$AGENT" exec "$STATE_FILE" 'env | grep -E "^AI0_(SID|KEY)=" || echo CLEAN_ENV' 30)"
+echo "$R_ENV" | grep -q "^CLEAN_ENV$" || fail "secret env leaked to child command: $R_ENV"
+echo "   OK cmd #1b (AI0_SID/AI0_KEY scrubbed from child command environment)"
 
 # 3c. No trailing newline
 R_NONL="$(sh "$AGENT" exec "$STATE_FILE" "printf 'no_newline_here'" 30)"
@@ -163,4 +167,67 @@ TARGET_PID=""
 grep -q "Session closed cleanly by agent." "$TARGET_LOG" || fail "target did not close cleanly: $(cat "$TARGET_LOG")"
 echo "   OK Session closed cleanly by agent"
 
-echo "ALL AI0 STREAMING + PUSH/PULL E2E TESTS PASSED."
+echo "=== 4. Live background mode (in-memory sh -c + real PTY close / SIGHUP survival) ==="
+BG_INIT="$(sh "$AGENT" init --repo erayarslan/ai0)"
+BG_STATE="$(printf '%s\n' "$BG_INIT" | awk -F= '/^STATE_FILE=/{print $2}')"
+[ -r "$BG_STATE" ] || fail "missing bg state file"
+# shellcheck disable=SC1090
+. "$BG_STATE"
+BG_SHORT="${AI0_SID:0:8}"
+BG_PIDFILE="${TMPDIR:-/tmp}/ai0-${BG_SHORT}.pid"
+BG_LOGFILE="${TMPDIR:-/tmp}/ai0-${BG_SHORT}.log"
+
+# Launch `sh -c "$(cat ai0.sh)" _ <SID> <KEY>` inside a real PTY, wait for parent exit,
+# then IMMEDIATELY close the PTY master FD (delivering SIGHUP to the session).
+python3 - "$TARGET" "$AI0_SID" "$AI0_KEY" "$AI0_RELAY" <<'PY'
+import os, pty, select, sys, time
+
+script_path, sid, key, relay = sys.argv[1:5]
+script = open(script_path, "r").read()
+pid, master_fd = pty.fork()
+if pid == 0:
+    os.execvp("sh", ["sh", "-c", script, "_", sid, key, "--relay", relay])
+out = bytearray()
+while True:
+    r, _, _ = select.select([master_fd], [], [], 2.0)
+    if r:
+        try:
+            chunk = os.read(master_fd, 4096)
+            if not chunk:
+                break
+            out.extend(chunk)
+        except OSError:
+            break
+    wpid, _ = os.waitpid(pid, os.WNOHANG)
+    if wpid == pid:
+        break
+os.close(master_fd)  # Simulates closing the terminal window (SIGHUP!)
+txt = out.decode(errors="replace")
+assert "Running in background" in txt, f"unexpected launch output: {txt!r}"
+print("   OK PTY launched & closed cleanly:", txt.splitlines()[0].strip())
+PY
+
+sleep 1
+[ -f "$BG_PIDFILE" ] || fail "missing bg pidfile $BG_PIDFILE"
+BG_PID="$(cat "$BG_PIDFILE")"
+kill -0 "$BG_PID" 2>/dev/null || fail "background runner died after PTY close! log: $(cat "$BG_LOGFILE" 2>/dev/null || true)"
+echo "   OK Background runner PID=$BG_PID survived terminal close (SIGHUP)"
+
+BG_WAIT="$(sh "$AGENT" wait "$BG_STATE" 45)"
+echo "$BG_WAIT" | grep -q "^CONNECTED=1$" && echo "$BG_WAIT" | grep -q "^MODE=background$" || fail "bg handshake failed: $BG_WAIT"
+BG_EXEC="$(sh "$AGENT" exec "$BG_STATE" 'echo survived_terminal_close' 30)"
+echo "$BG_EXEC" | grep -q "^survived_terminal_close$" && echo "$BG_EXEC" | grep -q "^EXIT=0$" || fail "bg exec failed: $BG_EXEC"
+echo "   OK Executed command via detached background runner over ppng.io"
+
+BG_CLOSE="$(sh "$AGENT" close "$BG_STATE")"
+echo "$BG_CLOSE" | grep -q "^CLOSED=1$" || fail "bg close failed: $BG_CLOSE"
+sleep 1
+if kill -0 "$BG_PID" 2>/dev/null; then
+  kill "$BG_PID" 2>/dev/null || true
+  fail "background PID=$BG_PID did not exit after close"
+fi
+[ ! -f "$BG_PIDFILE" ] || fail "pidfile was not cleaned up"
+rm -f "$BG_LOGFILE"
+echo "   OK Background runner exited cleanly and removed PID file"
+
+echo "ALL AI0 STREAMING + PUSH/PULL + BACKGROUND E2E TESTS PASSED."

@@ -13,6 +13,7 @@ set -eu
 AI0_RELAY="${AI0_RELAY:-https://ppng.io}"
 AI0_SID="${AI0_SID:-}"
 AI0_KEY="${AI0_KEY:-}"
+AI0_BG="${AI0_BG:-1}"
 AI0_AUTO="${AI0_AUTO:-0}"
 AI0_POLL_TIMEOUT="${AI0_POLL_TIMEOUT:-55}"
 AI0_MAX_IDLE="${AI0_MAX_IDLE:-1800}"
@@ -24,11 +25,13 @@ usage() {
 ai0 — attach an AI agent to this shell over an E2EE HTTPS rendezvous relay
 
 Usage:
-  sh ai0.sh <SID> <KEY> [--auto] [--relay URL]
-  AI0_SID=<SID> AI0_KEY=<KEY> sh ai0.sh [--auto] [--relay URL]
+  sh ai0.sh <SID> <KEY> [--bg|--fg] [--auto] [--relay URL]
+  AI0_SID=<SID> AI0_KEY=<KEY> sh ai0.sh [--bg|--fg] [--auto] [--relay URL]
 
 Options:
-  --auto         Skip per-command [y/N/a/q] approval prompt
+  --bg           Run detached in background (default; survives terminal close, not reboot)
+  --fg           Stay in foreground with interactive [y/N/a/q] approval prompt
+  --auto         Skip per-command approval prompt in --fg mode (implied by --bg)
   --relay URL    Override Piping Server relay (default: https://ppng.io)
   -h, --help     Show this help
 EOF
@@ -36,6 +39,14 @@ EOF
 
 while [ $# -gt 0 ]; do
     case "$1" in
+        --bg)
+            AI0_BG=1
+            shift
+            ;;
+        --fg)
+            AI0_BG=0
+            shift
+            ;;
         --auto)
             AI0_AUTO=1
             shift
@@ -96,10 +107,9 @@ if ! sleep 0.1 2>/dev/null; then
     AI0_TICK="1"
 fi
 
-# --- Private working directory & cleanup ---
-AI0_TMP="$(mktemp -d "${TMPDIR:-/tmp}/ai0.XXXXXX")"
-chmod 700 "$AI0_TMP"
-
+# --- Session state (initialized inside ai0_run so --bg parent never deletes child temp dir) ---
+AI0_TMP=""
+AI0_PIDFILE=""
 AI0_SEQ=0
 AI0_CHUNK=0
 AI0_CLOSED=0
@@ -306,44 +316,65 @@ cleanup() {
         printf 'TYPE=END\nEXIT=130\nTIMED_OUT=0\nCWD=%s\n---\n[ai0] disconnected by target user\n' "$AI0_CWD" > "$_bye_pt"
         send_frame "$AI0_SEQ" "$AI0_CHUNK" "$_bye_pt" 1 3 || true
     fi
-    rm -rf "$AI0_TMP"
+    [ -n "$AI0_TMP" ] && rm -rf "$AI0_TMP"
+    [ -n "$AI0_PIDFILE" ] && rm -f "$AI0_PIDFILE"
     exit "$_rc"
 }
 
-trap cleanup INT TERM EXIT
+ai0_run() {
+    AI0_TMP="$(mktemp -d "${TMPDIR:-/tmp}/ai0.XXXXXX")"
+    chmod 700 "$AI0_TMP"
+    trap cleanup INT TERM EXIT
 
-AI0_CWD="$(pwd)"
-AI0_OS="$(uname -s 2>/dev/null || echo unknown)"
-AI0_ARCH="$(uname -m 2>/dev/null || echo unknown)"
-AI0_HOST="$(hostname 2>/dev/null || echo unknown)"
-AI0_USER="$(id -un 2>/dev/null || echo "${USER:-unknown}")"
-AI0_SHELL="${SHELL:-/bin/sh}"
+    if [ "$AI0_BG" = "1" ]; then
+        trap '' HUP
+        AI0_AUTO=1
+        if [ -n "$AI0_PIDFILE" ]; then
+            _real_pid="$(sh -c 'echo $PPID')"
+            umask 077
+            printf '%s\n' "$_real_pid" > "$AI0_PIDFILE"
+            chmod 600 "$AI0_PIDFILE" 2>/dev/null || true
+        fi
+    fi
 
-_mode_label="APPROVAL (prompt per command)"
-[ "$AI0_AUTO" = "1" ] && _mode_label="AUTO (no confirmation prompt)"
+    AI0_CWD="$(pwd)"
+    AI0_OS="$(uname -s 2>/dev/null || echo unknown)"
+    AI0_ARCH="$(uname -m 2>/dev/null || echo unknown)"
+    AI0_HOST="$(hostname 2>/dev/null || echo unknown)"
+    AI0_USER="$(id -un 2>/dev/null || echo "${USER:-unknown}")"
+    AI0_SHELL="${SHELL:-/bin/sh}"
 
-echo "============================================================"
-echo " ai0 — E2EE streaming agent interface active"
-echo " Host  : ${AI0_USER}@${AI0_HOST} (${AI0_OS}/${AI0_ARCH})"
-echo " CWD   : ${AI0_CWD}"
-echo " Relay : ${AI0_RELAY}"
-echo " Mode  : ${_mode_label}"
-echo " Press Ctrl+C at any time to disconnect."
-echo "============================================================"
+    _mode_label="APPROVAL (prompt per command)"
+    [ "$AI0_AUTO" = "1" ] && _mode_label="AUTO (no confirmation prompt)"
+    [ "$AI0_BG" = "1" ] && _mode_label="BACKGROUND (detached; survives terminal close, not reboot)"
 
-# --- Step 1: Send encrypted hello handshake (seq 0) ---
-_hello_pt="${AI0_TMP}/hello_pt"
-_hello_env="${AI0_TMP}/hello_env"
-cat > "$_hello_pt" <<EOF
+    echo "============================================================"
+    echo " ai0 — E2EE streaming agent interface active"
+    echo " Host  : ${AI0_USER}@${AI0_HOST} (${AI0_OS}/${AI0_ARCH})"
+    echo " CWD   : ${AI0_CWD}"
+    echo " Relay : ${AI0_RELAY}"
+    echo " Mode  : ${_mode_label}"
+    if [ "$AI0_BG" = "1" ]; then
+        _real_pid="$(sh -c 'echo $PPID')"
+        echo " PID   : ${_real_pid}"
+    else
+        echo " Press Ctrl+C at any time to disconnect."
+    fi
+    echo "============================================================"
+
+    # --- Step 1: Send encrypted hello handshake (seq 0) ---
+    _hello_pt="${AI0_TMP}/hello_pt"
+    _hello_env="${AI0_TMP}/hello_env"
+    cat > "$_hello_pt" <<EOF
 PROTO=stream-v1
-FEATURES=stream,timeout,push,pull
+FEATURES=stream,timeout,push,pull,bg
 OS=${AI0_OS}
 ARCH=${AI0_ARCH}
 HOST=${AI0_HOST}
 USER=${AI0_USER}
 CWD=${AI0_CWD}
 SHELL=${AI0_SHELL}
-MODE=$( [ "$AI0_AUTO" = "1" ] && echo "auto" || echo "approval" )
+MODE=$( [ "$AI0_BG" = "1" ] && echo "background" || { [ "$AI0_AUTO" = "1" ] && echo "auto" || echo "approval"; } )
 EOF
 
 ai0_seal_file "hello" 0 "$_hello_pt" "$_hello_env"
@@ -600,6 +631,7 @@ while :; do
         command -v bash >/dev/null 2>&1 && _run_shell="bash"
 
         {
+            printf 'unset AI0_SID AI0_KEY AI0_ENC_KEY AI0_MAC_KEY\n'
             printf 'cd %s 2>/dev/null || true\n' "'$(printf '%s' "$AI0_CWD" | sed "s/'/'\\\\''/g")'"
             cat "$_cmd_body"
             printf '\n__ai0_rc=$?\n'
@@ -620,6 +652,9 @@ while :; do
 
         while kill -0 "$AI0_CHILD_PID" 2>/dev/null; do
             sleep "$AI0_TICK" 2>/dev/null || sleep 1
+            if ! kill -0 "$AI0_CHILD_PID" 2>/dev/null || [ -s "$_rc_file" ]; then
+                break
+            fi
 
             _cur_size="$(file_size "$_out_raw")"
             _now_t="$(date +%s)"
@@ -695,3 +730,34 @@ while :; do
 
     AI0_SEQ=$((AI0_SEQ + 1))
 done
+}
+
+# --- Entrypoint: detach cleanly in background by default, or run in foreground with --fg ---
+if [ "$AI0_BG" = "1" ]; then
+    _short="$(printf '%s' "$AI0_SID" | cut -c1-8)"
+    _base="${TMPDIR:-/tmp}/ai0-${_short}"
+    AI0_LOGFILE="${_base}.log"
+    AI0_PIDFILE="${_base}.pid"
+    umask 077
+    : > "$AI0_LOGFILE"
+    chmod 600 "$AI0_LOGFILE" 2>/dev/null || true
+
+    # Fork detached subshell ignoring SIGHUP with all stdio redirected away from TTY.
+    # Works identically for both `sh ai0.sh` and in-memory `sh -c "$(curl ...)"`.
+    (
+        trap '' HUP
+        ai0_run
+    ) </dev/null >>"$AI0_LOGFILE" 2>&1 &
+    _bg_pid=$!
+    if kill -0 "$_bg_pid" 2>/dev/null && [ ! -s "$AI0_PIDFILE" ]; then
+        printf '%s\n' "$_bg_pid" > "$AI0_PIDFILE"
+        chmod 600 "$AI0_PIDFILE" 2>/dev/null || true
+    fi
+
+    echo "[ai0] Running in background (PID=${_bg_pid}) — safe to close this terminal."
+    echo "[ai0] Ephemeral session: stops on agent close, idle (${AI0_MAX_IDLE}s), reboot, or: kill ${_bg_pid}"
+    echo "[ai0] Live log: tail -f ${AI0_LOGFILE}"
+    exit 0
+else
+    ai0_run
+fi

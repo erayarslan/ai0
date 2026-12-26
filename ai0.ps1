@@ -1,17 +1,22 @@
-﻿# ai0.ps1 — Zero-binary, end-to-end encrypted streaming Windows PowerShell runner for ai0.
+# ai0.ps1 - Zero-binary, end-to-end encrypted streaming Windows PowerShell runner for ai0.
 # Wire-compatible byte-for-byte with ai0.sh and skills/ai0/scripts/ai0-agent.sh.
-# Supports live chunked output streaming, per-command timeout with full process-tree kill,
-# binary-safe E2EE push/pull file transfer, persistent CWD, approval prompt, and Ctrl+C teardown.
+# Supports detached background mode (default), live chunked output streaming, per-command
+# timeout with full process-tree kill, binary-safe E2EE push/pull, persistent CWD, and approval mode.
 #
 # Usage:
-#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/erayarslan/ai0/main/ai0.ps1))) <SID> <KEY> [-Auto] [-Relay URL]
-#   $env:AI0_SID="<SID>"; $env:AI0_KEY="<KEY>"; .\ai0.ps1 [-Auto] [-Relay URL]
+#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/erayarslan/ai0/main/ai0.ps1))) <SID> <KEY> [-Fg] [-Auto] [-Relay URL]
+#   $env:AI0_SID="<SID>"; $env:AI0_KEY="<KEY>"; .\ai0.ps1 [-Fg] [-Auto] [-Relay URL]
 
 param(
     [Parameter(Position = 0)] [string]$Sid = $env:AI0_SID,
     [Parameter(Position = 1)] [string]$Key = $env:AI0_KEY,
+    [switch]$Fg,
     [switch]$Auto,
+    [switch]$BgChild,
     [string]$Relay = $(if ($env:AI0_RELAY) { $env:AI0_RELAY } else { "https://ppng.io" }),
+    [string]$LogFile = "",
+    [string]$PidFile = "",
+    [string]$SelfScript = "",
     [int]$PollTimeoutSec = 55,
     [int]$MaxIdleSec = 1800,
     [int]$DefaultCmdTimeoutSec = 60,
@@ -21,17 +26,124 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$Utf8WithBom = New-Object System.Text.UTF8Encoding($true)
+
 if ($env:AI0_AUTO -eq "1") { $Auto = $true }
+if ($env:AI0_BG -eq "0") { $Fg = $true }
 $Relay = $Relay.TrimEnd('/')
 
 if ([string]::IsNullOrWhiteSpace($Sid) -or [string]::IsNullOrWhiteSpace($Key)) {
-    Write-Error "Usage: ai0.ps1 <SID> <KEY> [-Auto] [-Relay https://ppng.io]"
+    Write-Error "Usage: ai0.ps1 <SID> <KEY> [-Fg] [-Auto] [-Relay https://ppng.io]"
     exit 2
 }
 
 if (-not ($Relay.StartsWith("https://") -or $Relay.StartsWith("http://127.0.0.1") -or $Relay.StartsWith("http://localhost"))) {
     Write-Error "[ai0] relay must use https:// (got $Relay)"
     exit 1
+}
+
+# --- Default background mode: truly detached hidden process (escapes terminal/SSH Job Objects) ---
+if ((-not $Fg) -and (-not $BgChild)) {
+    $short = if ($Sid.Length -ge 8) { $Sid.Substring(0, 8) } else { $Sid }
+    $tmpDir = [System.IO.Path]::GetTempPath()
+    $bgScript = Join-Path $tmpDir "ai0-${short}.ps1"
+    $bgLog = Join-Path $tmpDir "ai0-${short}.log"
+    $bgPidFile = Join-Path $tmpDir "ai0-${short}.pid"
+
+    $srcText = $null
+    if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
+        $srcText = [System.IO.File]::ReadAllText($PSCommandPath, $Utf8NoBom)
+    } else {
+        $srcText = $MyInvocation.MyCommand.ScriptBlock.ToString()
+    }
+    [System.IO.File]::WriteAllText($bgScript, $srcText, $Utf8WithBom)
+
+    $psExe = (Get-Process -Id $PID).Path
+    $cwdPath = (Get-Location).Path
+    $argStr = @(
+        "-NoProfile",
+        "-ExecutionPolicy", "Bypass",
+        "-File", "`"$bgScript`"",
+        "-BgChild",
+        "-Auto",
+        "-Relay", "`"$Relay`"",
+        "-LogFile", "`"$bgLog`"",
+        "-PidFile", "`"$bgPidFile`"",
+        "-SelfScript", "`"$bgScript`"",
+        "-PollTimeoutSec", "$PollTimeoutSec",
+        "-MaxIdleSec", "$MaxIdleSec",
+        "-DefaultCmdTimeoutSec", "$DefaultCmdTimeoutSec"
+    ) -join " "
+
+    $bgPid = 0
+    # Prefer CIM Win32_Process.Create so the background worker lives outside the caller's
+    # terminal/ConPTY/SSH Windows Job Object and survives terminal close without persisting across reboot.
+    try {
+        $oldProgress = $ProgressPreference
+        $ProgressPreference = "SilentlyContinue"
+        try {
+            $envList = New-Object 'System.Collections.Generic.List[string]'
+            foreach ($entry in [System.Environment]::GetEnvironmentVariables().GetEnumerator()) {
+                if ($entry.Key -notin @("AI0_SID", "AI0_KEY", "AI0_RELAY", "AI0_AUTO")) {
+                    $envList.Add("$($entry.Key)=$($entry.Value)")
+                }
+            }
+            $envList.Add("AI0_SID=$Sid")
+            $envList.Add("AI0_KEY=$Key")
+            $envList.Add("AI0_RELAY=$Relay")
+            $envList.Add("AI0_AUTO=1")
+
+            $startup = New-CimInstance -ClassName Win32_ProcessStartup -Property @{
+                ShowWindow = [uint16]0
+                EnvironmentVariables = [string[]]$envList.ToArray()
+            } -ClientOnly
+            $cimRes = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+                CommandLine = "`"$psExe`" $argStr"
+                CurrentDirectory = $cwdPath
+                ProcessStartupInformation = $startup
+            }
+            if ($cimRes.ReturnValue -eq 0 -and $cimRes.ProcessId -gt 0) {
+                $bgPid = [int]$cimRes.ProcessId
+            }
+        } finally {
+            $ProgressPreference = $oldProgress
+        }
+    } catch {}
+
+    if ($bgPid -le 0) {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $psExe
+        $psi.Arguments = $argStr
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.WorkingDirectory = $cwdPath
+        $psi.EnvironmentVariables["AI0_SID"] = $Sid
+        $psi.EnvironmentVariables["AI0_KEY"] = $Key
+        $psi.EnvironmentVariables["AI0_RELAY"] = $Relay
+        $psi.EnvironmentVariables["AI0_AUTO"] = "1"
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $bgPid = [int]$p.Id
+    }
+
+    if ((Get-Process -Id $bgPid -ErrorAction SilentlyContinue) -and -not (Test-Path -LiteralPath $bgPidFile)) {
+        [System.IO.File]::WriteAllText($bgPidFile, "${bgPid}`n", $Utf8NoBom)
+    }
+
+    Write-Host "[ai0] Running in background (PID=${bgPid}) - safe to close this terminal."
+    Write-Host "[ai0] Ephemeral session: stops on agent close, idle (${MaxIdleSec}s), reboot, or: Stop-Process -Id ${bgPid}"
+    Write-Host "[ai0] Live log: Get-Content -Wait `"$bgLog`""
+    exit 0
+}
+
+if ($BgChild) {
+    $Auto = $true
+    if ($PidFile) {
+        try { [System.IO.File]::WriteAllText($PidFile, "${PID}`n", $Utf8NoBom) } catch {}
+    }
+    if ($LogFile) {
+        try { Start-Transcript -Path $LogFile -Force | Out-Null } catch {}
+    }
 }
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -60,13 +172,13 @@ function Get-Sha256HexBytes([byte[]]$Bytes) {
 }
 
 function Get-Sha256Hex([string]$Text) {
-    return Get-Sha256HexBytes ([System.Text.Encoding]::UTF8.GetBytes($Text))
+    return Get-Sha256HexBytes ($Utf8NoBom.GetBytes($Text))
 }
 
 function Get-HmacSha256Hex([string]$MacKeyAscii, [string]$Message) {
-    $hmac = New-Object System.Security.Cryptography.HMACSHA256 (,[System.Text.Encoding]::UTF8.GetBytes($MacKeyAscii))
+    $hmac = New-Object System.Security.Cryptography.HMACSHA256 (,$Utf8NoBom.GetBytes($MacKeyAscii))
     try {
-        $bytes = [System.Text.Encoding]::UTF8.GetBytes($Message)
+        $bytes = $Utf8NoBom.GetBytes($Message)
         return Convert-BytesToHex ($hmac.ComputeHash($bytes))
     } finally {
         $hmac.Dispose()
@@ -80,6 +192,9 @@ function Get-ChannelId([string]$Direction, [int]$Seq) {
 $EncKeyHex = Get-Sha256Hex "ai0-enc:${Key}"
 $EncKeyBytes = Convert-HexToBytes $EncKeyHex
 $MacKeyAscii = Get-Sha256Hex "ai0-mac:${Key}"
+
+# Immediately scrub credentials from process env so child commands never inherit them
+Remove-Item Env:AI0_SID, Env:AI0_KEY -ErrorAction SilentlyContinue
 
 function Protect-Ai0Bytes([string]$Direction, [int]$Seq, [byte[]]$PlainBytes) {
     $iv = New-Object byte[] 16
@@ -110,7 +225,7 @@ function Protect-Ai0Bytes([string]$Direction, [int]$Seq, [byte[]]$PlainBytes) {
 }
 
 function Protect-Ai0Message([string]$Direction, [int]$Seq, [string]$Plaintext) {
-    return Protect-Ai0Bytes $Direction $Seq ([System.Text.Encoding]::UTF8.GetBytes($Plaintext))
+    return Protect-Ai0Bytes $Direction $Seq ($Utf8NoBom.GetBytes($Plaintext))
 }
 
 function Unprotect-Ai0Bytes([string]$ExpectedDir, [int]$ExpectedSeq, [string]$Envelope) {
@@ -150,14 +265,14 @@ function Unprotect-Ai0Bytes([string]$ExpectedDir, [int]$ExpectedSeq, [string]$En
 function Unprotect-Ai0Message([string]$ExpectedDir, [int]$ExpectedSeq, [string]$Envelope) {
     $bytes = Unprotect-Ai0Bytes $ExpectedDir $ExpectedSeq $Envelope
     if ($null -eq $bytes) { return $null }
-    return [System.Text.Encoding]::UTF8.GetString($bytes)
+    return $Utf8NoBom.GetString($bytes)
 }
 
 function Send-Relay([string]$Channel, [string]$Body, [int]$TimeoutSec = 45) {
     $client = New-Object System.Net.Http.HttpClient
     $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
     try {
-        $content = New-Object System.Net.Http.StringContent($Body, [System.Text.Encoding]::UTF8, "text/plain")
+        $content = New-Object System.Net.Http.StringContent($Body, $Utf8NoBom, "text/plain")
         $resp = $client.PostAsync("${Relay}/${Channel}", $content).GetAwaiter().GetResult()
         return $resp.IsSuccessStatusCode
     } catch {
@@ -183,9 +298,9 @@ function Receive-Relay([string]$Channel, [int]$TimeoutSec = 55) {
     }
 }
 
-function Send-Frame([int]$Seq, [int]$ChunkIdx, [string]$Plaintext, [int]$MaxTries = 6, [int]$TimeoutSec = 45) {
+function Send-FrameBytes([int]$Seq, [int]$ChunkIdx, [byte[]]$PlainBytes, [int]$MaxTries = 6, [int]$TimeoutSec = 45) {
     $dir = "out-${Seq}"
-    $env = Protect-Ai0Message $dir $ChunkIdx $Plaintext
+    $env = Protect-Ai0Bytes $dir $ChunkIdx $PlainBytes
     $ch = Get-ChannelId $dir $ChunkIdx
     for ($t = 1; $t -le $MaxTries; $t++) {
         if (Send-Relay $ch $env $TimeoutSec) { return $true }
@@ -193,10 +308,57 @@ function Send-Frame([int]$Seq, [int]$ChunkIdx, [string]$Plaintext, [int]$MaxTrie
     return $false
 }
 
+function Send-Frame([int]$Seq, [int]$ChunkIdx, [string]$Plaintext, [int]$MaxTries = 6, [int]$TimeoutSec = 45) {
+    return Send-FrameBytes $Seq $ChunkIdx ($Utf8NoBom.GetBytes($Plaintext)) $MaxTries $TimeoutSec
+}
+
+function Get-FileLength([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return [long]0 }
+    try {
+        $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try { return [long]$fs.Length } finally { $fs.Dispose() }
+    } catch {
+        return [long]0
+    }
+}
+
+function Read-FileSlice([string]$Path, [long]$Offset, [int]$MaxBytes = 0) {
+    if (-not (Test-Path -LiteralPath $Path)) { return ,(New-Object byte[] 0) }
+    $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    try {
+        $len = $fs.Length
+        if ($len -le $Offset) { return ,(New-Object byte[] 0) }
+        $toRead = [long]($len - $Offset)
+        if ($MaxBytes -gt 0 -and $toRead -gt $MaxBytes) { $toRead = [long]$MaxBytes }
+        $fs.Seek($Offset, [System.IO.SeekOrigin]::Begin) | Out-Null
+        $buf = New-Object byte[] $toRead
+        $total = 0
+        while ($total -lt $toRead) {
+            $n = $fs.Read($buf, $total, [int]($toRead - $total))
+            if ($n -le 0) { break }
+            $total += $n
+        }
+        if ($total -eq $toRead) { return ,$buf }
+        $trimmed = New-Object byte[] $total
+        [Array]::Copy($buf, 0, $trimmed, 0, $total)
+        return ,$trimmed
+    } finally {
+        $fs.Dispose()
+    }
+}
+
+function Combine-Bytes([byte[]]$A, [byte[]]$B) {
+    if ($null -eq $A) { $A = New-Object byte[] 0 }
+    if ($null -eq $B) { $B = New-Object byte[] 0 }
+    $res = New-Object byte[] ($A.Length + $B.Length)
+    [Array]::Copy($A, 0, $res, 0, $A.Length)
+    [Array]::Copy($B, 0, $res, $A.Length, $B.Length)
+    return ,$res
+}
+
 function Stop-ProcessTree([System.Diagnostics.Process]$Proc) {
     if ($null -eq $Proc) { return }
     try {
-        # Kill entire Windows process tree (including grandchildren like ping.exe / python.exe)
         & cmd.exe /c "taskkill /T /F /PID $($Proc.Id) >nul 2>&1" | Out-Null
     } catch {}
     try { if (-not $Proc.HasExited) { $Proc.Kill() } } catch {}
@@ -225,29 +387,33 @@ $Ai0Cwd = (Get-Location).Path
 $Ai0Host = $env:COMPUTERNAME
 $Ai0User = $env:USERNAME
 $Ai0Arch = $env:PROCESSOR_ARCHITECTURE
-$ModeLabel = if ($Auto) { "AUTO (no confirmation prompt)" } else { "APPROVAL (prompt per command)" }
+$ModeLabel = if ($BgChild) { "BACKGROUND (detached; survives terminal close, not reboot)" } elseif ($Auto) { "AUTO (no confirmation prompt)" } else { "APPROVAL (prompt per command)" }
 
 Write-Host "============================================================"
-Write-Host " ai0 — E2EE streaming agent interface active (Windows PowerShell)"
+Write-Host " ai0 - E2EE streaming agent interface active (Windows PowerShell)"
 Write-Host " Host  : ${Ai0User}@${Ai0Host} (Windows/${Ai0Arch})"
 Write-Host " CWD   : ${Ai0Cwd}"
 Write-Host " Relay : ${Relay}"
 Write-Host " Mode  : ${ModeLabel}"
-Write-Host " Press Ctrl+C at any time to disconnect."
+if ($BgChild) {
+    Write-Host " PID   : ${PID}"
+} else {
+    Write-Host " Press Ctrl+C at any time to disconnect."
+}
 Write-Host "============================================================"
 
 try {
     # Step 1: Hello handshake (seq 0)
     $helloPlain = @(
         "PROTO=stream-v1",
-        "FEATURES=stream,timeout,push,pull",
+        "FEATURES=stream,timeout,push,pull,bg",
         "OS=Windows",
         "ARCH=${Ai0Arch}",
         "HOST=${Ai0Host}",
         "USER=${Ai0User}",
         "CWD=${Ai0Cwd}",
         "SHELL=powershell",
-        "MODE=$(if ($Auto) { 'auto' } else { 'approval' })"
+        "MODE=$(if ($BgChild) { 'background' } elseif ($Auto) { 'auto' } else { 'approval' })"
     ) -join "`n"
     $helloPlain += "`n"
 
@@ -414,7 +580,7 @@ try {
             $seq++; continue
         }
 
-        # --- Handle EXEC ---
+        # --- Handle EXEC (file-backed streaming; avoids PS 5.1 Register-ObjectEvent drops) ---
         $cmdTrim = $cmdText.TrimEnd("`r", "`n")
         if ($cmdTrim -eq "__AI0_CLOSE__") {
             Write-Host "[ai0] Session closed cleanly by agent."
@@ -434,136 +600,120 @@ try {
 
         $rc = 0
         $timedOut = 0
-        $finalChunk = ""
+        $finalBytes = New-Object byte[] 0
 
         if ($runIt) {
             $scriptFile = Join-Path $Ai0Tmp "cmd_${seq}.ps1"
+            $outFile = Join-Path $Ai0Tmp "out_${seq}.bin"
             $pwdFile = Join-Path $Ai0Tmp "cwd_${seq}.txt"
             $rcFile = Join-Path $Ai0Tmp "rc_${seq}.txt"
-            Remove-Item -Force -ErrorAction SilentlyContinue $scriptFile, $pwdFile, $rcFile
+            Remove-Item -Force -ErrorAction SilentlyContinue $scriptFile, $outFile, $pwdFile, $rcFile
+            [System.IO.File]::WriteAllBytes($outFile, (New-Object byte[] 0))
 
             $escapedCwd = $Ai0Cwd.Replace("'", "''")
             $escapedPwd = $pwdFile.Replace("'", "''")
             $escapedRc = $rcFile.Replace("'", "''")
             $wrapper = @"
+Remove-Item Env:AI0_SID, Env:AI0_KEY, Env:AI0_RELAY, Env:AI0_AUTO -ErrorAction SilentlyContinue
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding(`$false)
 Set-Location -LiteralPath '$escapedCwd'
 `$global:LASTEXITCODE = 0
 try {
 $cmdTrim
-    `$__rc = if (`$LASTEXITCODE -and `$LASTEXITCODE -ne 0) { [int]`$LASTEXITCODE } elseif (-not `$?) { 1 } else { 0 }
+    `$__ok = `$?
+    `$__rc = if (`$LASTEXITCODE -and `$LASTEXITCODE -ne 0) { [int]`$LASTEXITCODE } elseif (-not `$__ok) { 1 } else { 0 }
 } catch {
-    Write-Output (`$_ | Out-String)
+    [Console]::Error.WriteLine((`$_ | Out-String).TrimEnd())
     `$__rc = 1
 }
-[System.IO.File]::WriteAllText('$escapedPwd', (Get-Location).Path, [System.Text.Encoding]::UTF8)
-[System.IO.File]::WriteAllText('$escapedRc', "`$__rc", [System.Text.Encoding]::UTF8)
+`$__utf8 = New-Object System.Text.UTF8Encoding(`$false)
+[System.IO.File]::WriteAllText('$escapedPwd', (Get-Location).Path, `$__utf8)
+[System.IO.File]::WriteAllText('$escapedRc', "`$__rc", `$__utf8)
 exit `$__rc
 "@
-            [System.IO.File]::WriteAllText($scriptFile, $wrapper, [System.Text.Encoding]::UTF8)
+            [System.IO.File]::WriteAllText($scriptFile, $wrapper, $Utf8WithBom)
 
+            $psExe = (Get-Process -Id $PID).Path
             $psi = New-Object System.Diagnostics.ProcessStartInfo
-            $psi.FileName = (Get-Process -Id $PID).Path
-            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$scriptFile`""
+            $psi.FileName = "cmd.exe"
+            $psi.Arguments = "/c `"`"$psExe`" -NoProfile -ExecutionPolicy Bypass -File `"$scriptFile`" > `"$outFile`" 2>&1 < NUL`""
             $psi.UseShellExecute = $false
-            $psi.RedirectStandardOutput = $true
-            $psi.RedirectStandardError = $true
             $psi.CreateNoWindow = $true
 
-            $buf = New-Object System.Text.StringBuilder
-            $bufLock = New-Object Object
-            $onData = {
-                param($sender, $e)
-                if ($null -ne $e.Data) {
-                    [System.Threading.Monitor]::Enter($Event.MessageData.Lock)
-                    try { $Event.MessageData.Buf.AppendLine($e.Data) | Out-Null } finally { [System.Threading.Monitor]::Exit($Event.MessageData.Lock) }
-                }
-            }
-
-            $proc = New-Object System.Diagnostics.Process
-            $proc.StartInfo = $psi
-            $stateObj = @{ Buf = $buf; Lock = $bufLock }
-            $outEv = Register-ObjectEvent -InputObject $proc -EventName OutputDataReceived -Action $onData -MessageData $stateObj
-            $errEv = Register-ObjectEvent -InputObject $proc -EventName ErrorDataReceived -Action $onData -MessageData $stateObj
-
-            $proc.Start() | Out-Null
-            $proc.BeginOutputReadLine()
-            $proc.BeginErrorReadLine()
-
+            $proc = [System.Diagnostics.Process]::Start($psi)
             $cmdStart = Get-Date
             $lastFlush = $cmdStart
+            [long]$sentBytes = 0
 
-            try {
-                while (-not $proc.HasExited) {
-                    Start-Sleep -Milliseconds 200
-                    $nowT = Get-Date
-                    $chunk = ""
-                    # Snapshot without clearing so failed sends never drop output
-                    [System.Threading.Monitor]::Enter($bufLock)
-                    try {
-                        if ($buf.Length -gt 0 -and ((($nowT - $lastFlush).TotalSeconds -ge 1) -or ($buf.Length -ge $FlushBytes))) {
-                            $chunk = $buf.ToString()
-                        }
-                    } finally { [System.Threading.Monitor]::Exit($bufLock) }
+            while (-not $proc.HasExited) {
+                Start-Sleep -Milliseconds 200
+                if ($proc.HasExited) { break }
+                $nowT = Get-Date
+                $curLen = Get-FileLength $outFile
+                $delta = $curLen - $sentBytes
 
-                    if ($chunk.Length -gt 0) {
-                        # Bounded 1 x 8s chunk flush so timeout enforcement stays tight
-                        if (Send-Frame $seq $chunkIdx "TYPE=CHUNK`n---`n${chunk}" 1 8) {
-                            Write-Host $chunk -NoNewline
-                            [System.Threading.Monitor]::Enter($bufLock)
-                            try { $buf.Remove(0, $chunk.Length) | Out-Null } finally { [System.Threading.Monitor]::Exit($bufLock) }
+                if ($delta -gt 0 -and ((($nowT - $lastFlush).TotalSeconds -ge 1) -or ($delta -ge $FlushBytes))) {
+                    $chunkBytes = Read-FileSlice $outFile $sentBytes ([int][Math]::Min($delta, 262144))
+                    if ($chunkBytes.Length -gt 0) {
+                        $hdrBytes = $Utf8NoBom.GetBytes("TYPE=CHUNK`n---`n")
+                        $frameBytes = Combine-Bytes $hdrBytes $chunkBytes
+                        if (Send-FrameBytes $seq $chunkIdx $frameBytes 1 8) {
+                            Write-Host ($Utf8NoBom.GetString($chunkBytes)) -NoNewline
+                            $sentBytes += $chunkBytes.Length
                             $chunkIdx++
                             $lastFlush = Get-Date
                         }
                     }
-
-                    if ((((Get-Date) - $cmdStart).TotalSeconds) -ge $cmdTimeout) {
-                        $timedOut = 1
-                        $rc = 124
-                        Stop-ProcessTree $proc
-                        break
-                    }
                 }
-                $proc.WaitForExit(3000) | Out-Null
-            } finally {
-                Unregister-Event -SourceIdentifier $outEv.Name -ErrorAction SilentlyContinue
-                Unregister-Event -SourceIdentifier $errEv.Name -ErrorAction SilentlyContinue
-                Remove-Job -Id $outEv.Id, $errEv.Id -Force -ErrorAction SilentlyContinue
+
+                if ((((Get-Date) - $cmdStart).TotalSeconds) -ge $cmdTimeout) {
+                    $timedOut = 1
+                    $rc = 124
+                    Stop-ProcessTree $proc
+                    break
+                }
+            }
+            $proc.WaitForExit(3000) | Out-Null
+
+            $finalBytes = Read-FileSlice $outFile $sentBytes 0
+            if ($finalBytes.Length -gt 0) {
+                Write-Host ($Utf8NoBom.GetString($finalBytes)) -NoNewline
             }
 
-            [System.Threading.Monitor]::Enter($bufLock)
-            try {
-                if ($buf.Length -gt 0) { $finalChunk = $buf.ToString(); $buf.Clear() | Out-Null }
-            } finally { [System.Threading.Monitor]::Exit($bufLock) }
-
-            if ($finalChunk.Length -gt 0) { Write-Host $finalChunk -NoNewline }
-
             if ($timedOut -eq 0) {
-                if (Test-Path $rcFile) {
-                    $rc = [int](Get-Content -Raw $rcFile).Trim()
+                if (Test-Path -LiteralPath $rcFile) {
+                    $rc = [int]([System.IO.File]::ReadAllText($rcFile, $Utf8NoBom)).Trim()
                 } else {
                     $rc = $proc.ExitCode
                 }
-                if (Test-Path $pwdFile) {
-                    $nextCwd = (Get-Content -Raw $pwdFile).Trim()
+                if (Test-Path -LiteralPath $pwdFile) {
+                    $nextCwd = ([System.IO.File]::ReadAllText($pwdFile, $Utf8NoBom)).Trim()
                     if (Test-Path -LiteralPath $nextCwd) { $Ai0Cwd = $nextCwd }
                 }
             } else {
                 Write-Host "[ai0] Command timed out after ${cmdTimeout}s."
-                $finalChunk += "`n[ai0] command timed out after ${cmdTimeout}s`n"
+                $note = $Utf8NoBom.GetBytes("`n[ai0] command timed out after ${cmdTimeout}s`n")
+                $finalBytes = Combine-Bytes $finalBytes $note
             }
             $proc.Dispose()
         } else {
             Write-Host "[ai0] Command rejected."
-            $finalChunk = "[ai0] command rejected by target user`n"
+            $finalBytes = $Utf8NoBom.GetBytes("[ai0] command rejected by target user`n")
             $rc = 126
         }
 
-        $endPayload = "TYPE=END`nEXIT=${rc}`nTIMED_OUT=${timedOut}`nCWD=${Ai0Cwd}`n---`n${finalChunk}"
-        if (-not (Send-Frame $seq $chunkIdx $endPayload 6 45)) {
+        $endHdr = $Utf8NoBom.GetBytes("TYPE=END`nEXIT=${rc}`nTIMED_OUT=${timedOut}`nCWD=${Ai0Cwd}`n---`n")
+        $endPayload = Combine-Bytes $endHdr $finalBytes
+        if (-not (Send-FrameBytes $seq $chunkIdx $endPayload 6 45)) {
             Write-Warning "[ai0] failed to deliver final result for seq #${seq}"
         }
         $seq++
     }
 } finally {
+    if ($BgChild -and $LogFile) {
+        try { Stop-Transcript | Out-Null } catch {}
+    }
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $Ai0Tmp
+    if ($PidFile) { Remove-Item -Force -ErrorAction SilentlyContinue $PidFile }
+    if ($SelfScript) { Remove-Item -Force -ErrorAction SilentlyContinue $SelfScript }
 }

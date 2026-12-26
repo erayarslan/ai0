@@ -34,7 +34,7 @@ Give the user the printed copy-paste one-liner for their target OS (Linux/macOS 
 sh ./scripts/ai0-agent.sh wait <STATE_FILE> 300
 ```
 
-Prints `CONNECTED=1`, `PROTO`, `FEATURES`, `OS`, `ARCH`, `HOST`, `USER`, `CWD`, `SHELL`, and `MODE` (`approval` or `auto`).
+Prints `CONNECTED=1`, `PROTO`, `FEATURES`, `OS`, `ARCH`, `HOST`, `USER`, `CWD`, `SHELL`, and `MODE` (`background`, `approval`, or `auto`). By default, target runners detach into an ephemeral background process that keeps running if the user closes their terminal and exits cleanly on `close`, idle timeout, `kill`, or reboot (`--fg` / `-Fg` keeps interactive approval in the foreground).
 
 ### 3. Run commands on the target PC (`exec`)
 

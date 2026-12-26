@@ -26,36 +26,63 @@ Zero accounts. Zero servers to deploy. Zero compiled binaries. End-to-end encryp
   - Fresh 128-bit CSPRNG IV per frame, `AES-256-CBC` ciphertext, authenticated with `HMAC-SHA256` over `v1:<direction>:<seq>:<iv>:<ct_b64>`.
   - Byte-identical across Linux OpenSSL, macOS LibreSSL, and Windows PowerShell `.NET`.
   - Opaque 24-hex per-frame channel paths (`SHA256("ai0-ch:" + SID + ":" + dir + ":" + seq)[0:24]`).
-- **Human-in-the-Loop Default**: Target terminal prints every command and file transfer and prompts `[y]es / [N]o / [a]lways / [q]uit` on `/dev/tty` unless started with `--auto` / `-Auto`. Press `Ctrl+C` at any time to disconnect immediately.
+- **Ephemeral Background Mode (Default)**: Target runner detaches immediately, survives closing the terminal (`SIGHUP`-immune on Linux/macOS, hidden detached process on Windows), prints its PID, log path, and stop command, and **never persists across reboots** (no systemd/launchd/registry daemon). Pass `--fg` (or `-Fg` on Windows) to stay in the foreground with interactive `[y]es / [N]o / [a]lways / [q]uit` per-command approval.
 
 ---
 
 ## Quick Start
 
-### 1. Give the skill to your AI agent
-Copy `skills/ai0/` into your agent's skill directory (e.g. `.agents/skills/ai0/`, `~/.gemini/config/skills/ai0/`, or `~/.claude/skills/ai0/`).
+### 1. Install the `ai0` skill (give this prompt to your AI agent)
 
-### 2. Ask your agent to start an `ai0` session
-```sh
-sh skills/ai0/scripts/ai0-agent.sh init --repo erayarslan/ai0
+Paste this prompt into any AI coding agent (Antigravity, Claude Code, Codex, OpenCode, Cursor, etc.):
+
+```text
+Install the ai0 skill from https://github.com/erayarslan/ai0 (folder `skills/ai0`) into your skills directory so you can use it to connect to remote computers.
 ```
 
+*(Manual alternative: copy `skills/ai0/` into `.agents/skills/ai0/`, `~/.gemini/config/skills/ai0/`, or `~/.claude/skills/ai0/`.)*
+
+### 2. Start a session (give this prompt to your AI agent)
+
+```text
+Start an ai0 session so I can connect you to my other computer.
+```
+
+Your agent will generate a fresh 128-bit `SID` and 256-bit `KEY`, wait for the encrypted handshake, and print a single one-liner for you to copy.
+
 ### 3. Run the one-liner on the target PC
+
+Paste the command your agent gave you on the target computer:
 
 **Linux / macOS**:
 ```sh
 sh -c "$(curl -fsSL https://raw.githubusercontent.com/erayarslan/ai0/main/ai0.sh)" _ <SID> <KEY>
 ```
+*(Detaches in the background so you can close the terminal; pass `--fg` for foreground `[y/N/a/q]` approval mode.)*
 
 **Windows 10/11 PowerShell**:
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/erayarslan/ai0/main/ai0.ps1))) <SID> <KEY>
 ```
+*(Spawns a detached hidden process so you can close PowerShell; pass `-Fg` for foreground `[y/N/a/q]` approval mode.)*
 
 *(Credentials `<SID>` and `<KEY>` are passed locally after the download command, never inside GitHub URLs. You can also pass them via `AI0_SID` and `AI0_KEY` env vars.)*
 
-### 4. Agent commands
+### 4. Ask your agent to work on the target PC
+
+Once connected, just talk to your agent normally, for example:
+- *"Check disk usage and active Docker containers on the target PC."*
+- *"Pull `/var/log/app.log` to my local workspace and inspect the errors."*
+- *"Close the ai0 session when you're done."*
+
+---
+
+## Manual / CLI Reference
+
+Under the hood, the skill drives `skills/ai0/scripts/ai0-agent.sh`:
+
 ```sh
+sh skills/ai0/scripts/ai0-agent.sh init  --repo erayarslan/ai0
 sh skills/ai0/scripts/ai0-agent.sh wait  <STATE_FILE> 300
 sh skills/ai0/scripts/ai0-agent.sh exec  <STATE_FILE> "uname -a" 60
 sh skills/ai0/scripts/ai0-agent.sh push  <STATE_FILE> ./local.bin /tmp/remote.bin
