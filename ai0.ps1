@@ -98,12 +98,12 @@ if (-not $suppliedCreds) {
 }
 
 if (-not (Test-Ai0Creds $Sid $Key)) {
-    Write-Error "[ai0] invalid or missing session token (expected <hex-sid>:<hex-key>)"
+    [Console]::Error.WriteLine("[ai0] error: invalid or missing session token (expected <hex-sid>:<hex-key>)")
     return
 }
 
 if (-not ($Relay.StartsWith("https://") -or $Relay.StartsWith("http://127.0.0.1") -or $Relay.StartsWith("http://localhost"))) {
-    Write-Error "[ai0] relay must use https:// (got $Relay)"
+    [Console]::Error.WriteLine("[ai0] error: relay must use https:// (got $Relay)")
     return
 }
 

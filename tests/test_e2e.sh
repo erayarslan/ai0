@@ -321,8 +321,10 @@ PY
   sleep 1
   Z_PID="$(cat "$Z_PIDFILE")"
   kill -0 "$Z_PID" 2>/dev/null || fail "background runner died after zsh auto-close"
-  sh "$AGENT" wait "$Z_STATE" 45 | grep -q "^CONNECTED=1$" || fail "zsh bg handshake failed"
-  sh "$AGENT" close "$Z_STATE" | grep -q "^CLOSED=1$" || fail "zsh bg close failed"
+  Z_WAIT="$(sh "$AGENT" wait "$Z_STATE" 45)"
+  grep -q "^CONNECTED=1$" <<< "$Z_WAIT" || fail "zsh bg handshake failed: $Z_WAIT"
+  Z_CLOSE="$(sh "$AGENT" close "$Z_STATE")"
+  grep -q "^CLOSED=1$" <<< "$Z_CLOSE" || fail "zsh bg close failed: $Z_CLOSE"
   sleep 1
   rm -f "$Z_LOGFILE"
   echo "   OK Interactive zsh auto-closed cleanly while detached worker survived"
