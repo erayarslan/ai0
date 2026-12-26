@@ -10,10 +10,13 @@ fail() {
   exit 1
 }
 
-echo "=== 1. Syntax checks (sh -n) ==="
+echo "=== 1. Syntax & bad-token rejection checks ==="
 sh -n "$TARGET"
 sh -n "$AGENT"
-echo "   OK POSIX sh syntax clean for ai0.sh and ai0-agent.sh"
+if sh "$TARGET" "https://raw.githubusercontent.com/erayarslan/ai0/main/ai0.sh" >/dev/null 2>&1; then
+  fail "ai0.sh accepted a URL as a valid session token!"
+fi
+echo "   OK POSIX sh syntax clean & malformed token rejected without spawning worker"
 
 echo "=== 2. Offline crypto & tamper-rejection + cross-runtime (.NET/Python math) check ==="
 python3 - <<'PY'
@@ -266,6 +269,64 @@ fi
 [ ! -f "$BG_PIDFILE" ] || fail "pidfile was not cleaned up"
 rm -f "$BG_LOGFILE"
 echo "   OK Background runner exited cleanly and removed PID file"
+
+# If zsh is installed (macOS default shell), also verify interactive zsh auto-closes cleanly
+if command -v zsh >/dev/null 2>&1; then
+  Z_INIT="$(sh "$AGENT" init --repo erayarslan/ai0)"
+  Z_STATE="$(printf '%s\n' "$Z_INIT" | awk -F= '/^STATE_FILE=/{print $2}')"
+  # shellcheck disable=SC1090
+  . "$Z_STATE"
+  Z_SHORT="${AI0_SID:0:8}"
+  Z_PIDFILE="${TMP_BASE}/ai0-${Z_SHORT}.pid"
+  Z_LOGFILE="${TMP_BASE}/ai0-${Z_SHORT}.log"
+  python3 - "$TARGET" "$AI0_SID" "$AI0_KEY" "$AI0_RELAY" <<'PY'
+import os, pty, select, sys, time
+
+script_path, sid, key, relay = sys.argv[1:5]
+pid, master_fd = pty.fork()
+if pid == 0:
+    os.execvp("zsh", ["zsh", "-f", "-i"])
+time.sleep(0.3)
+os.write(master_fd, f'cat "{script_path}" | sh -s -- --relay "{relay}"\n'.encode())
+out = bytearray()
+sent_tok = False
+shell_closed = False
+deadline = time.time() + 15.0
+while time.time() < deadline:
+    r, _, _ = select.select([master_fd], [], [], 0.2)
+    if r:
+        try:
+            chunk = os.read(master_fd, 4096)
+            if not chunk:
+                break
+            out.extend(chunk)
+            if (not sent_tok) and (b"Paste session token" in out):
+                os.write(master_fd, f"{sid}:{key}\n".encode())
+                sent_tok = True
+        except OSError:
+            break
+    wpid, _ = os.waitpid(pid, os.WNOHANG)
+    if wpid == pid:
+        shell_closed = True
+        break
+if not shell_closed:
+    time.sleep(0.3)
+    wpid, _ = os.waitpid(pid, os.WNOHANG)
+    shell_closed = (wpid == pid)
+os.close(master_fd)
+txt = out.decode(errors="replace")
+assert sent_tok and key not in txt and sid not in txt, f"zsh prompt failed: {txt!r}"
+assert shell_closed, f"interactive zsh did not auto-close! {txt!r}"
+PY
+  sleep 1
+  Z_PID="$(cat "$Z_PIDFILE")"
+  kill -0 "$Z_PID" 2>/dev/null || fail "background runner died after zsh auto-close"
+  sh "$AGENT" wait "$Z_STATE" 45 | grep -q "^CONNECTED=1$" || fail "zsh bg handshake failed"
+  sh "$AGENT" close "$Z_STATE" | grep -q "^CLOSED=1$" || fail "zsh bg close failed"
+  sleep 1
+  rm -f "$Z_LOGFILE"
+  echo "   OK Interactive zsh auto-closed cleanly while detached worker survived"
+fi
 
 echo "=== 5. Instant SIGTERM kill (<3s while curl polls) & offline backoff check ==="
 K_SID="$(openssl rand -hex 16)"

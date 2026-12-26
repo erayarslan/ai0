@@ -98,27 +98,55 @@ done
 
 AI0_RELAY="${AI0_RELAY%/}"
 
-# Support single combined <SID>:<KEY> token argument
-if [ -n "$AI0_SID" ] && [ -z "$AI0_KEY" ]; then
-    case "$AI0_SID" in
+is_valid_creds() {
+    _vc_sid="$1"
+    _vc_key="$2"
+    [ "${#_vc_sid}" -ge 16 ] && [ "${#_vc_sid}" -le 64 ] || return 1
+    [ "${#_vc_key}" -ge 32 ] && [ "${#_vc_key}" -le 128 ] || return 1
+    case "$_vc_sid" in ''|*[!0-9a-fA-F]*) return 1 ;; esac
+    case "$_vc_key" in ''|*[!0-9a-fA-F]*) return 1 ;; esac
+    return 0
+}
+
+parse_token() {
+    _pt_raw="$(printf '%s' "$1" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+    AI0_SID=""
+    AI0_KEY=""
+    case "$_pt_raw" in
         *:*)
-            _tok="$AI0_SID"
-            AI0_SID="${_tok%%:*}"
-            AI0_KEY="${_tok#*:}"
-            unset _tok
+            AI0_SID="${_pt_raw%%:*}"
+            AI0_KEY="${_pt_raw#*:}"
+            ;;
+        *" "*)
+            AI0_SID="$(printf '%s' "$_pt_raw" | awk '{print $1}')"
+            AI0_KEY="$(printf '%s' "$_pt_raw" | awk '{print $2}')"
             ;;
     esac
+    unset _pt_raw
+}
+
+# Support single combined <SID>:<KEY> token argument
+_supplied_creds=0
+if [ -n "$AI0_SID" ] || [ -n "$AI0_KEY" ]; then
+    _supplied_creds=1
+    if [ -n "$AI0_SID" ] && [ -z "$AI0_KEY" ]; then
+        case "$AI0_SID" in
+            *:*) parse_token "$AI0_SID" ;;
+        esac
+    fi
 fi
 
 # Prompt on /dev/tty with echo disabled if credentials were not passed (avoids shell history & ps aux leaks)
-if [ -z "$AI0_SID" ] || [ -z "$AI0_KEY" ]; then
-    _tok=""
-    if [ -r /dev/tty ]; then
+if [ "$_supplied_creds" -eq 0 ] && [ -r /dev/tty ]; then
+    _tries_tok=0
+    while [ "$_tries_tok" -lt 3 ]; do
         _stty_saved="$(stty -g < /dev/tty 2>/dev/null || true)"
         trap 'if [ -n "$_stty_saved" ]; then stty "$_stty_saved" < /dev/tty 2>/dev/null || true; else stty echo < /dev/tty 2>/dev/null || true; fi; printf "\n" > /dev/tty; exit 130' INT TERM
         stty -echo < /dev/tty 2>/dev/null || true
         printf '[ai0] Paste session token (hidden): ' > /dev/tty
-        IFS= read -r _tok < /dev/tty || _tok=""
+        _tok=""
+        _read_ok=1
+        IFS= read -r _tok < /dev/tty || _read_ok=0
         if [ -n "$_stty_saved" ]; then
             stty "$_stty_saved" < /dev/tty 2>/dev/null || true
         else
@@ -126,23 +154,22 @@ if [ -z "$AI0_SID" ] || [ -z "$AI0_KEY" ]; then
         fi
         trap - INT TERM
         printf '\n' > /dev/tty
-    fi
-    _tok="$(printf '%s' "$_tok" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
-    case "$_tok" in
-        *:*)
-            AI0_SID="${_tok%%:*}"
-            AI0_KEY="${_tok#*:}"
-            ;;
-        *" "*)
-            AI0_SID="$(printf '%s' "$_tok" | awk '{print $1}')"
-            AI0_KEY="$(printf '%s' "$_tok" | awk '{print $2}')"
-            ;;
-    esac
-    unset _tok
+
+        parse_token "$_tok"
+        unset _tok
+        if is_valid_creds "$AI0_SID" "$AI0_KEY"; then
+            break
+        fi
+        [ "$_read_ok" -eq 1 ] || break
+        _tries_tok=$((_tries_tok + 1))
+        if [ "$_tries_tok" -lt 3 ]; then
+            printf '[ai0] Invalid token (expected <hex-sid>:<hex-key>); try again.\n' > /dev/tty
+        fi
+    done
 fi
 
-if [ -z "$AI0_SID" ] || [ -z "$AI0_KEY" ]; then
-    echo "[ai0] error: session token (<SID>:<KEY>) is required" >&2
+if ! is_valid_creds "$AI0_SID" "$AI0_KEY"; then
+    echo "[ai0] error: invalid or missing session token (expected <hex-sid>:<hex-key>)" >&2
     usage
     exit 2
 fi
@@ -847,14 +874,14 @@ while :; do
 done
 }
 
-close_parent_terminal() {
-    [ "${AI0_KEEP_OPEN:-0}" = "0" ] || return 0
-    [ -t 1 ] || return 0
-    [ -n "${PPID:-}" ] || return 0
+can_close_parent_terminal() {
+    [ "${AI0_KEEP_OPEN:-0}" = "0" ] || return 1
+    [ -t 1 ] || return 1
+    [ -n "${PPID:-}" ] || return 1
     _cp_comm="$(ps -p "$PPID" -o comm= 2>/dev/null | sed 's#.*/##; s/^-//')"
     case "$_cp_comm" in
         bash|zsh|fish|sh|dash|ksh|tcsh|csh|ash) ;;
-        *) return 0 ;;
+        *) return 1 ;;
     esac
     _cp_args="$(ps -p "$PPID" -o args= 2>/dev/null || true)"
     _cp_first=1
@@ -864,12 +891,12 @@ close_parent_terminal() {
             continue
         fi
         case "$_cp_tok" in
-            -c) return 0 ;;
+            -c) return 1 ;;
             -*) ;;
-            *) return 0 ;;
+            *) return 1 ;;
         esac
     done
-    kill -HUP "$PPID" 2>/dev/null || true
+    return 0
 }
 
 # --- Entrypoint: detach cleanly in background by default, or run in foreground with --fg ---
@@ -895,10 +922,16 @@ if [ "$AI0_BG" = "1" ]; then
         chmod 600 "$AI0_PIDFILE" 2>/dev/null || true
     fi
 
-    echo "[ai0] Running in background (PID=${_bg_pid}) — closing terminal."
-    echo "[ai0] Ephemeral session: stops on agent close, idle (${AI0_MAX_IDLE}s), reboot, or: kill ${_bg_pid}"
-    echo "[ai0] Live log: tail -f ${AI0_LOGFILE}"
-    close_parent_terminal
+    if can_close_parent_terminal; then
+        echo "[ai0] Running in background (PID=${_bg_pid}) — closing terminal."
+        echo "[ai0] Ephemeral session: stops on agent close, idle (${AI0_MAX_IDLE}s), reboot, or: kill ${_bg_pid}"
+        echo "[ai0] Live log: tail -f ${AI0_LOGFILE}"
+        kill -HUP "$PPID" 2>/dev/null || true
+    else
+        echo "[ai0] Running in background (PID=${_bg_pid}) — safe to close this terminal."
+        echo "[ai0] Ephemeral session: stops on agent close, idle (${AI0_MAX_IDLE}s), reboot, or: kill ${_bg_pid}"
+        echo "[ai0] Live log: tail -f ${AI0_LOGFILE}"
+    fi
     exit 0
 else
     ai0_run

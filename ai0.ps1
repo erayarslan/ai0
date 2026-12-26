@@ -43,47 +43,62 @@ if ($env:AI0_BG -eq "0") { $Fg = $true }
 if ($env:AI0_KEEP_OPEN -eq "1") { $KeepOpen = $true }
 $Relay = $Relay.TrimEnd('/')
 
+function Test-Ai0Creds([string]$S, [string]$K) {
+    if ([string]::IsNullOrWhiteSpace($S) -or [string]::IsNullOrWhiteSpace($K)) { return $false }
+    return ($S -match '^[0-9a-fA-F]{16,64}$') -and ($K -match '^[0-9a-fA-F]{32,128}$')
+}
+
+$suppliedCreds = (-not [string]::IsNullOrWhiteSpace($Sid)) -or (-not [string]::IsNullOrWhiteSpace($Key))
 if ((-not [string]::IsNullOrWhiteSpace($Sid)) -and $Sid.Contains(":") -and [string]::IsNullOrWhiteSpace($Key)) {
     $colonIdx = $Sid.IndexOf(":")
     $Key = $Sid.Substring($colonIdx + 1).Trim()
     $Sid = $Sid.Substring(0, $colonIdx).Trim()
 }
 
-if ([string]::IsNullOrWhiteSpace($Sid) -or [string]::IsNullOrWhiteSpace($Key)) {
-    $tok = ""
-    if (-not [Console]::IsInputRedirected) {
-        try {
-            $sec = Read-Host -AsSecureString "[ai0] Paste session token (hidden)"
-            if ($null -ne $sec) {
-                $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
-                try {
-                    $tok = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
-                } finally {
-                    [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
-                    $sec.Dispose()
+if (-not $suppliedCreds) {
+    $maxAttempts = if ([Console]::IsInputRedirected) { 1 } else { 3 }
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        $tok = ""
+        if (-not [Console]::IsInputRedirected) {
+            try {
+                $sec = Read-Host -AsSecureString "[ai0] Paste session token (hidden)"
+                if ($null -ne $sec) {
+                    $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
+                    try {
+                        $tok = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
+                    } finally {
+                        [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+                        $sec.Dispose()
+                    }
                 }
+            } catch {
+                $tok = ""
             }
-        } catch {
-            $tok = ""
+        } else {
+            $tok = [Console]::In.ReadLine()
         }
-    } else {
-        $tok = [Console]::In.ReadLine()
+        $tok = if ($null -ne $tok) { $tok.Trim() } else { "" }
+        $Sid = ""
+        $Key = ""
+        if ($tok.Contains(":")) {
+            $colonIdx = $tok.IndexOf(":")
+            $Sid = $tok.Substring(0, $colonIdx).Trim()
+            $Key = $tok.Substring($colonIdx + 1).Trim()
+        } elseif ($tok -match '^\S+\s+\S+$') {
+            $tokParts = $tok -split '\s+', 2
+            $Sid = $tokParts[0].Trim()
+            $Key = $tokParts[1].Trim()
+        }
+        $tok = $null
+        if (Test-Ai0Creds $Sid $Key) { break }
+        if ($attempt -lt $maxAttempts) {
+            Write-Host "[ai0] Invalid token (expected <hex-sid>:<hex-key>); try again."
+        }
     }
-    $tok = if ($null -ne $tok) { $tok.Trim() } else { "" }
-    if ($tok.Contains(":")) {
-        $colonIdx = $tok.IndexOf(":")
-        $Sid = $tok.Substring(0, $colonIdx).Trim()
-        $Key = $tok.Substring($colonIdx + 1).Trim()
-    } elseif ($tok -match '^\S+\s+\S+$') {
-        $tokParts = $tok -split '\s+', 2
-        $Sid = $tokParts[0].Trim()
-        $Key = $tokParts[1].Trim()
-    }
-    $tok = $null
 }
 
-if ([string]::IsNullOrWhiteSpace($Sid) -or [string]::IsNullOrWhiteSpace($Key)) {
-    Write-Error "Usage: ai0.ps1 [<SID>:<KEY>] [-Fg] [-Prompt] [-Relay https://ppng.io]"
+if (-not (Test-Ai0Creds $Sid $Key)) {
+    Write-Error "[ai0] invalid or missing session token (expected <hex-sid>:<hex-key>)"
     return
 }
 
@@ -129,6 +144,7 @@ if ((-not $Fg) -and (-not $BgChild)) {
     ) -join " "
 
     $bgPid = 0
+    $cimDetached = $false
     # Prefer CIM Win32_Process.Create so the background worker lives outside the caller's
     # terminal/ConPTY/SSH Windows Job Object and survives terminal close without persisting across reboot.
     try {
@@ -157,6 +173,7 @@ if ((-not $Fg) -and (-not $BgChild)) {
             }
             if ($cimRes.ReturnValue -eq 0 -and $cimRes.ProcessId -gt 0) {
                 $bgPid = [int]$cimRes.ProcessId
+                $cimDetached = $true
             }
         } finally {
             $ProgressPreference = $oldProgress
@@ -184,6 +201,12 @@ if ((-not $Fg) -and (-not $BgChild)) {
 
     if ($KeepOpen) {
         Write-Host "[ai0] Running in background (PID=${bgPid}) - safe to close this terminal."
+        Write-Host "[ai0] Ephemeral session: stops on agent close, idle (${MaxIdleSec}s), reboot, or: Stop-Process -Id ${bgPid}"
+        Write-Host "[ai0] Live log: Get-Content -Wait `"$bgLog`""
+        return
+    }
+    if (-not $cimDetached) {
+        Write-Host "[ai0] Running in background (PID=${bgPid}) - WMI/CIM unavailable, keeping terminal open so worker stays alive."
         Write-Host "[ai0] Ephemeral session: stops on agent close, idle (${MaxIdleSec}s), reboot, or: Stop-Process -Id ${bgPid}"
         Write-Host "[ai0] Live log: Get-Content -Wait `"$bgLog`""
         return

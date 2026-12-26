@@ -26,6 +26,10 @@ PY
 powershell.exe -NoProfile -Command "\$errs = \$null; [void][System.Management.Automation.Language.Parser]::ParseFile('$PS1_WIN', [ref]\$null, [ref]\$errs); if (\$errs.Count -gt 0) { \$errs | ForEach-Object { Write-Error \$_ }; exit 1 }"
 echo "   OK Windows PowerShell AST parse clean"
 
+BAD_OUT="$(printf 'https://example.com/not-a-token\n' | powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((Get-Content -Raw '$PS1_WIN'))) -Relay '$RELAY'; Write-Host 'HOST_SURVIVED_BAD_TOKEN'" 2>&1 | strip_cr || true)"
+printf '%s\n' "$BAD_OUT" | grep -q "HOST_SURVIVED_BAD_TOKEN" || fail "bad token should not close host or spawn worker: $BAD_OUT"
+echo "   OK Malformed token rejected without closing terminal or spawning worker"
+
 echo "=== 2. Live Windows E2E session (default CIM background mode) over ${RELAY} ==="
 INIT_OUT="$(AI0_RELAY="$RELAY" sh "$AGENT" init --repo erayarslan/ai0)"
 STATE_FILE="$(printf '%s\n' "$INIT_OUT" | awk -F= '/^STATE_FILE=/{print $2}')"
