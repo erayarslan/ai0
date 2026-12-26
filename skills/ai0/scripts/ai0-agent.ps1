@@ -589,12 +589,12 @@ function Invoke-Wait([string[]]$CmdArgs) {
                 for ($i = 0; $i -lt $len; $i++) { $b[$i] = [Convert]::ToByte($Hex.Substring($i * 2, 2), 16) }
                 return ,$b
             }
-            function Open-Hello([string]$Env) {
+            function Open-Hello([string]$Env, [byte[]]$KeyBytes, [string]$MacKey) {
                 $clean = ($Env -replace '[\r\n]', '')
                 $parts = $clean.Split(':')
                 if ($parts.Length -ne 6 -or $parts[0] -cne "v1" -or $parts[1] -cne "hello" -or $parts[2] -cne "0" -or $parts[3] -cnotmatch '^[0-9a-f]{32}$') { return $null }
                 $signed = "$($parts[0]):$($parts[1]):$($parts[2]):$($parts[3]):$($parts[4])"
-                $hmac = New-Object System.Security.Cryptography.HMACSHA256 (,$utf8.GetBytes($MacKeyAscii))
+                $hmac = New-Object System.Security.Cryptography.HMACSHA256 (,$utf8.GetBytes($MacKey))
                 try {
                     $calc = ([System.BitConverter]::ToString($hmac.ComputeHash($utf8.GetBytes($signed))) -replace '-', '').ToLowerInvariant()
                 } finally { $hmac.Dispose() }
@@ -604,7 +604,7 @@ function Invoke-Wait([string[]]$CmdArgs) {
                     try {
                         $aes.Mode = [System.Security.Cryptography.CipherMode]::CBC
                         $aes.Padding = [System.Security.Cryptography.PaddingMode]::PKCS7
-                        $aes.Key = $EncKeyBytes
+                        $aes.Key = $KeyBytes
                         $aes.IV = (Hex-ToBytes $parts[3])
                         $dec = $aes.CreateDecryptor()
                         try {
@@ -693,7 +693,7 @@ function Invoke-Wait([string[]]$CmdArgs) {
                 }
 
                 if (-not [string]::IsNullOrEmpty($txt)) {
-                    $pt = Open-Hello $txt
+                    $pt = Open-Hello $txt $EncKeyBytes $MacKeyAscii
                     if ($null -ne $pt) {
                         return @{ Relay = $RelayUrl; Plaintext = $pt }
                     }
@@ -874,7 +874,10 @@ function Invoke-Push([string[]]$CmdArgs) {
     if ($ftype -eq "END") {
         $rc = if ($frame.Headers.ContainsKey("EXIT")) { $frame.Headers["EXIT"] } else { "1" }
         $cwd = if ($frame.Headers.ContainsKey("CWD")) { $frame.Headers["CWD"] } else { "" }
-        if ($frame.Body.Length -gt 0) { [Console]::Out.Write($Utf8NoBom.GetString($frame.Body)) }
+        if ($frame.Body.Length -gt 0) {
+            [Console]::Out.Write($Utf8NoBom.GetString($frame.Body))
+            if ($frame.Body[$frame.Body.Length - 1] -ne 10) { [Console]::Out.Write("`n") }
+        }
         [Console]::Out.Write("---`nEXIT=${rc}`nCWD=${cwd}`n")
         [Console]::Out.Flush()
         return
@@ -903,7 +906,10 @@ function Invoke-Push([string[]]$CmdArgs) {
     }
     $rc = if ($conf.Headers.ContainsKey("EXIT")) { $conf.Headers["EXIT"] } else { "1" }
     $cwd = if ($conf.Headers.ContainsKey("CWD")) { $conf.Headers["CWD"] } else { "" }
-    if ($conf.Body.Length -gt 0) { [Console]::Out.Write($Utf8NoBom.GetString($conf.Body)) }
+    if ($conf.Body.Length -gt 0) {
+        [Console]::Out.Write($Utf8NoBom.GetString($conf.Body))
+        if ($conf.Body[$conf.Body.Length - 1] -ne 10) { [Console]::Out.Write("`n") }
+    }
     [Console]::Out.Write("---`nEXIT=${rc}`nCWD=${cwd}`n")
     [Console]::Out.Flush()
 }
@@ -931,7 +937,10 @@ function Invoke-Pull([string[]]$CmdArgs) {
     if ($ftype -eq "END") {
         $rc = if ($frame.Headers.ContainsKey("EXIT")) { $frame.Headers["EXIT"] } else { "1" }
         $cwd = if ($frame.Headers.ContainsKey("CWD")) { $frame.Headers["CWD"] } else { "" }
-        if ($frame.Body.Length -gt 0) { [Console]::Out.Write($Utf8NoBom.GetString($frame.Body)) }
+        if ($frame.Body.Length -gt 0) {
+            [Console]::Out.Write($Utf8NoBom.GetString($frame.Body))
+            if ($frame.Body[$frame.Body.Length - 1] -ne 10) { [Console]::Out.Write("`n") }
+        }
         [Console]::Out.Write("---`nEXIT=${rc}`nCWD=${cwd}`n")
         [Console]::Out.Flush()
         return

@@ -2,10 +2,11 @@
 name: ai0
 description: >-
   Connect to a remote target computer over an end-to-end encrypted, zero-account
-  HTTPS rendezvous relay (`ppng.io` or custom Piping Server) when the user runs
-  a single `curl` / PowerShell one-liner on that machine. Use when the user asks
-  to summon the agent onto another PC, run commands or transfer files on a remote
-  host without SSH, or start/manage an `ai0` remote shell session.
+  HTTPS rendezvous relay (`ppng.io`, automatic `ntfy.sh` fallback, or custom
+  Piping/ntfy Server) when the user runs a single `curl` / PowerShell one-liner
+  on that machine. Use when the user asks to summon the agent onto another PC,
+  run commands or transfer files on a remote host without SSH, or start/manage
+  an `ai0` remote shell session.
 ---
 
 # ai0 — Remote Agent Shell & File Interface
@@ -41,6 +42,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File <skill-dir>/scripts/ai0-agen
 ```sh
 sh <skill-dir>/scripts/ai0-agent.sh wait <STATE_FILE> 300
 ```
+*(On native Windows without `sh`, use `powershell -NoProfile -ExecutionPolicy Bypass -File <skill-dir>/scripts/ai0-agent.ps1 ...` for `wait`, `exec`, `push`, `pull`, and `close`.)*
 
 Then reply to the user with **ALL THREE ready-to-copy fenced code blocks** (one for **Linux / macOS**, one for **Windows PowerShell**, and the **Session token** to paste at the hidden prompt so credentials never enter shell history or `ps aux`):
 

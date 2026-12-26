@@ -1,0 +1,100 @@
+name: Security Lint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  shellcheck-and-audit:
+    name: ShellCheck & Static Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run ShellCheck on shipped scripts and test suites
+        run: |
+          shellcheck -S info ai0.sh skills/ai0/scripts/ai0-agent.sh
+          shellcheck -S warning tests/test_e2e.sh tests/test_win_e2e.sh
+
+      - name: Verify zero binaries, pure 7-bit ASCII PowerShell, and strict URL allowlist
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, subprocess, sys
+
+          # 1. Zero compiled binaries anywhere in git tree (only text + assets/demo.gif)
+          allowed_binary = {"assets/demo.gif"}
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          for rel in tracked:
+              data = pathlib.Path(rel).read_bytes()
+              if b"\x00" in data and rel not in allowed_binary:
+                  sys.exit(f"FAIL: unexpected binary file tracked in repo: {rel}")
+          print(f"OK zero unexpected binary files across {len(tracked)} tracked files")
+
+          # 2. Pure 7-bit ASCII check on PowerShell scripts (no BOM, no hidden Unicode/homoglyphs)
+          for ps in ["ai0.ps1", "skills/ai0/scripts/ai0-agent.ps1"]:
+              data = pathlib.Path(ps).read_bytes()
+              bad = [i for i, b in enumerate(data) if b >= 128]
+              if bad:
+                  sys.exit(f"FAIL: non-ASCII bytes in {ps} at offsets {bad[:10]}")
+              print(f"OK {ps} is pure 7-bit ASCII ({len(data)} bytes)")
+
+          # 3. Strict URL host allowlist across all shipped scripts
+          allowed_hosts = {"ppng.io", "ntfy.sh", "raw.githubusercontent.com", "127.0.0.1", "localhost"}
+          url_re = re.compile(r'https?://([A-Za-z0-9.-]+)')
+          for scr in ["ai0.sh", "ai0.ps1", "skills/ai0/scripts/ai0-agent.sh", "skills/ai0/scripts/ai0-agent.ps1"]:
+              txt = pathlib.Path(scr).read_text(encoding="utf-8")
+              hosts = set(url_re.findall(txt))
+              bad_hosts = hosts - allowed_hosts
+              if bad_hosts:
+                  sys.exit(f"FAIL: unexpected URL host(s) in {scr}: {sorted(bad_hosts)}")
+              print(f"OK {scr} URL hosts strictly within allowlist: {sorted(hosts)}")
+          PY
+
+  psscriptanalyzer:
+    name: PSScriptAnalyzer (PowerShell)
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run PowerShell AST parse & PSScriptAnalyzer security rules
+        shell: pwsh
+        run: |
+          Install-Module -Name PSScriptAnalyzer -RequiredVersion 1.23.0 -Force -Scope CurrentUser
+          $exclude = @(
+            "PSAvoidUsingWriteHost",
+            "PSAvoidUsingEmptyCatchBlock",
+            "PSUseApprovedVerbs",
+            "PSUseSingularNouns",
+            "PSUseShouldProcessForStateChangingFunctions"
+          )
+          $files = @("ai0.ps1", "skills/ai0/scripts/ai0-agent.ps1")
+          $findings = @()
+          foreach ($f in $files) {
+            $errs = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$null, [ref]$errs)
+            if ($errs.Count -gt 0) {
+              $errs | ForEach-Object { Write-Error $_ }
+              exit 1
+            }
+            $findings += @(Invoke-ScriptAnalyzer -Path $f -Severity Error,Warning -ExcludeRule $exclude)
+          }
+          if ($findings.Count -gt 0) {
+            $findings | Format-Table ScriptName, Line, Severity, RuleName, Message -AutoSize
+            exit 1
+          }
+          Write-Output "OK PSScriptAnalyzer clean (0 findings across $($files.Count) PowerShell scripts)"

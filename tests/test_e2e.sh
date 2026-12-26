@@ -82,47 +82,47 @@ TARGET_PID=$!
 
 # 3a. Handshake
 WAIT_OUT="$(sh "$AGENT" wait "$STATE_FILE" 45)"
-echo "$WAIT_OUT" | grep -q "^CONNECTED=1$" || fail "handshake failed: $WAIT_OUT"
-echo "$WAIT_OUT" | grep -q "^MODE=auto$" || fail "expected default MODE=auto in --fg: $WAIT_OUT"
-echo "$WAIT_OUT" | grep -q "^FEATURES=stream,timeout,push,pull,bg,ntfy$" || fail "missing FEATURES: $WAIT_OUT"
+grep -q "^CONNECTED=1$" <<< "$WAIT_OUT" || fail "handshake failed: $WAIT_OUT"
+grep -q "^MODE=auto$" <<< "$WAIT_OUT" || fail "expected default MODE=auto in --fg: $WAIT_OUT"
+grep -q "^FEATURES=stream,timeout,push,pull,bg,ntfy$" <<< "$WAIT_OUT" || fail "missing FEATURES: $WAIT_OUT"
 echo "   OK Handshake verified ($(echo "$WAIT_OUT" | grep -E '^(PROTO|FEATURES|OS|HOST)=' | tr '\n' ' '))"
 
 # 3b. Fast command + trailing comment + verify secrets are NOT leaked in child env
 R1="$(sh "$AGENT" exec "$STATE_FILE" 'echo "hello from ai0" # trailing comment' 30)"
-echo "$R1" | grep -q "^EXIT=0$" && echo "$R1" | grep -q "^CHUNKS=1$" && echo "$R1" | grep -q "^hello from ai0$" || fail "cmd1 failed: $R1"
+grep -q "^EXIT=0$" <<< "$R1" && grep -q "^CHUNKS=1$" <<< "$R1" && grep -q "^hello from ai0$" <<< "$R1" || fail "cmd1 failed: $R1"
 echo "   OK cmd #1 (fast single-frame + trailing comment) -> EXIT=0 CHUNKS=1"
 
 R_ENV="$(sh "$AGENT" exec "$STATE_FILE" 'env | grep -E "^AI0_(SID|KEY)=" || echo CLEAN_ENV' 30)"
-echo "$R_ENV" | grep -q "^CLEAN_ENV$" || fail "secret env leaked to child command: $R_ENV"
+grep -q "^CLEAN_ENV$" <<< "$R_ENV" || fail "secret env leaked to child command: $R_ENV"
 echo "   OK cmd #1b (AI0_SID/AI0_KEY scrubbed from child command environment)"
 
 # 3c. No trailing newline
 R_NONL="$(sh "$AGENT" exec "$STATE_FILE" "printf 'no_newline_here'" 30)"
-echo "$R_NONL" | grep -q "^no_newline_here$" && echo "$R_NONL" | grep -q "^EXIT=0$" || fail "no-newline failed: $R_NONL"
+grep -q "^no_newline_here$" <<< "$R_NONL" && grep -q "^EXIT=0$" <<< "$R_NONL" || fail "no-newline failed: $R_NONL"
 echo "   OK cmd #2 (no trailing newline cleanly separated from trailer)"
 
 # 3d. Persistent CWD
 R2="$(sh "$AGENT" exec "$STATE_FILE" "cd '${TEST_TMP}' && pwd" 30)"
-echo "$R2" | grep -q "^CWD=${TEST_TMP}$" || fail "cwd update failed: $R2"
+grep -q "^CWD=${TEST_TMP}$" <<< "$R2" || fail "cwd update failed: $R2"
 R3="$(sh "$AGENT" exec "$STATE_FILE" 'pwd' 30)"
-echo "$R3" | grep -q "^${TEST_TMP}$" || fail "cwd did not persist: $R3"
+grep -q "^${TEST_TMP}$" <<< "$R3" || fail "cwd did not persist: $R3"
 echo "   OK cmd #3 & #4 (persistent CWD -> ${TEST_TMP})"
 
 # 3e. Combined stdout + stderr + non-zero exit
 R4="$(sh "$AGENT" exec "$STATE_FILE" 'echo out_line; echo err_msg >&2; exit 42' 30)"
-echo "$R4" | grep -q "^EXIT=42$" && echo "$R4" | grep -q "^out_line$" && echo "$R4" | grep -q "^err_msg$" || fail "stderr/exit failed: $R4"
+grep -q "^EXIT=42$" <<< "$R4" && grep -q "^out_line$" <<< "$R4" && grep -q "^err_msg$" <<< "$R4" || fail "stderr/exit failed: $R4"
 echo "   OK cmd #5 (stdout + stderr + EXIT=42 propagation)"
 
 # 3f. Live multi-chunk streaming
 R5="$(sh "$AGENT" exec "$STATE_FILE" 'for i in 1 2 3; do echo "tick-$i"; sleep 1; done' 15)"
-echo "$R5" | grep -q "^EXIT=0$" && echo "$R5" | grep -q "^tick-1$" && echo "$R5" | grep -q "^tick-3$" || fail "streaming failed: $R5"
+grep -q "^EXIT=0$" <<< "$R5" && grep -q "^tick-1$" <<< "$R5" && grep -q "^tick-3$" <<< "$R5" || fail "streaming failed: $R5"
 CHUNKS_5="$(echo "$R5" | awk -F= '/^CHUNKS=/{print $2}')"
 [ "${CHUNKS_5:-0}" -ge 2 ] || fail "expected CHUNKS>=2, got ${CHUNKS_5:-0}"
 echo "   OK cmd #6 (live multi-chunk streaming -> CHUNKS=$CHUNKS_5)"
 
 # 3g. Infinite loop -> target-enforced timeout + partial output
 R6="$(sh "$AGENT" exec "$STATE_FILE" 'i=0; while :; do i=$((i+1)); echo "loop-$i"; sleep 1; done' 3)"
-echo "$R6" | grep -q "^EXIT=124$" && echo "$R6" | grep -q "^TIMED_OUT=1$" && echo "$R6" | grep -q "^loop-1$" || fail "timeout test failed: $R6"
+grep -q "^EXIT=124$" <<< "$R6" && grep -q "^TIMED_OUT=1$" <<< "$R6" && grep -q "^loop-1$" <<< "$R6" || fail "timeout test failed: $R6"
 echo "   OK cmd #7 (infinite loop timed out -> EXIT=124, TIMED_OUT=1, partial output preserved)"
 
 # 3h. Large >64 KiB lossless output after timeout
@@ -138,19 +138,19 @@ python3 -c "import os; open('${SRC_BIN}','wb').write(b'\x00\xff\x0a\x0d' + os.ur
 SRC_SHA="$(openssl dgst -sha256 < "$SRC_BIN" | awk '{print $NF}')"
 
 P_OUT="$(sh "$AGENT" push "$STATE_FILE" "$SRC_BIN" "nested/uploaded.bin" 60)"
-echo "$P_OUT" | grep -q "^EXIT=0$" && echo "$P_OUT" | grep -q "^SHA256=${SRC_SHA}$" || fail "push failed: $P_OUT"
+grep -q "^EXIT=0$" <<< "$P_OUT" && grep -q "^SHA256=${SRC_SHA}$" <<< "$P_OUT" || fail "push failed: $P_OUT"
 [ -f "${TEST_TMP}/nested/uploaded.bin" ] || fail "pushed file missing on target"
 echo "   OK cmd #9 (binary push 20 KiB + NUL bytes -> sha256=${SRC_SHA:0:12}...)"
 
 # 3j. Binary file PULL + byte-for-byte equality
 DL_OUT="$(sh "$AGENT" pull "$STATE_FILE" "nested/uploaded.bin" "$PULLED_BIN" 60)"
-echo "$DL_OUT" | grep -q "^EXIT=0$" && echo "$DL_OUT" | grep -q "^SHA256=${SRC_SHA}$" || fail "pull failed: $DL_OUT"
+grep -q "^EXIT=0$" <<< "$DL_OUT" && grep -q "^SHA256=${SRC_SHA}$" <<< "$DL_OUT" || fail "pull failed: $DL_OUT"
 cmp -s "$SRC_BIN" "$PULLED_BIN" || fail "pulled binary differs from original!"
 echo "   OK cmd #10 (binary pull 20 KiB -> byte-for-byte identical)"
 
 # 3k. Missing-file PULL error handling (session stays synced)
 MISS_OUT="$(sh "$AGENT" pull "$STATE_FILE" "does-not-exist.bin" "${TEST_TMP}/nope.bin" 30)"
-echo "$MISS_OUT" | grep -q "^EXIT=1$" || fail "missing pull should return EXIT=1: $MISS_OUT"
+grep -q "^EXIT=1$" <<< "$MISS_OUT" || fail "missing pull should return EXIT=1: $MISS_OUT"
 echo "   OK cmd #11 (missing file pull -> EXIT=1 cleanly, no desync)"
 
 # 3l. Post-abort sequence resilience (deliver cmd, kill agent mid-wait, verify next cmd still works!)
@@ -160,12 +160,12 @@ echo "   OK cmd #11 (missing file pull -> EXIT=1 cleanly, no desync)"
 SEQ_BEFORE="$(awk -F"'" '/^AI0_SEQ=/{print $2}' "$STATE_FILE")"
 R_AFTER="$(sh "$AGENT" exec "$STATE_FILE" 'echo synced_ok' 30)"
 SEQ_AFTER="$(awk -F"'" '/^AI0_SEQ=/{print $2}' "$STATE_FILE")"
-echo "$R_AFTER" | grep -q "^synced_ok$" && [ "$SEQ_AFTER" -eq $((SEQ_BEFORE + 1)) ] || fail "seq sync check failed"
+grep -q "^synced_ok$" <<< "$R_AFTER" && [ "$SEQ_AFTER" -eq $((SEQ_BEFORE + 1)) ] || fail "seq sync check failed"
 echo "   OK cmd #12 (state sequence persisted cleanly: ${SEQ_BEFORE} -> ${SEQ_AFTER})"
 
 # 3m. Clean close
 CLOSE_OUT="$(sh "$AGENT" close "$STATE_FILE")"
-echo "$CLOSE_OUT" | grep -q "^CLOSED=1$" || fail "close failed: $CLOSE_OUT"
+grep -q "^CLOSED=1$" <<< "$CLOSE_OUT" || fail "close failed: $CLOSE_OUT"
 wait "$TARGET_PID"
 TARGET_PID=""
 grep -q "Session closed cleanly by agent." "$TARGET_LOG" || fail "target did not close cleanly: $(cat "$TARGET_LOG")"
@@ -254,13 +254,13 @@ esac
 echo "   OK Background runner PID=$BG_PID survived SIGHUP with zero secrets in ps args"
 
 BG_WAIT="$(sh "$AGENT" wait "$BG_STATE" 45)"
-echo "$BG_WAIT" | grep -q "^CONNECTED=1$" && echo "$BG_WAIT" | grep -q "^MODE=background$" || fail "bg handshake failed: $BG_WAIT"
+grep -q "^CONNECTED=1$" <<< "$BG_WAIT" && grep -q "^MODE=background$" <<< "$BG_WAIT" || fail "bg handshake failed: $BG_WAIT"
 BG_EXEC="$(sh "$AGENT" exec "$BG_STATE" 'echo survived_terminal_close' 30)"
-echo "$BG_EXEC" | grep -q "^survived_terminal_close$" && echo "$BG_EXEC" | grep -q "^EXIT=0$" || fail "bg exec failed: $BG_EXEC"
+grep -q "^survived_terminal_close$" <<< "$BG_EXEC" && grep -q "^EXIT=0$" <<< "$BG_EXEC" || fail "bg exec failed: $BG_EXEC"
 echo "   OK Executed command via detached background runner over ppng.io"
 
 BG_CLOSE="$(sh "$AGENT" close "$BG_STATE")"
-echo "$BG_CLOSE" | grep -q "^CLOSED=1$" || fail "bg close failed: $BG_CLOSE"
+grep -q "^CLOSED=1$" <<< "$BG_CLOSE" || fail "bg close failed: $BG_CLOSE"
 sleep 1
 if kill -0 "$BG_PID" 2>/dev/null; then
   kill "$BG_PID" 2>/dev/null || true

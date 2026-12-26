@@ -266,6 +266,7 @@ file_size() {
 }
 
 resolve_path() {
+    # shellcheck disable=SC2088
     case "$1" in
         "~") printf '%s' "${HOME:-$AI0_CWD}" ;;
         "~/"*) printf '%s/%s' "${HOME:-$AI0_CWD}" "${1#~/}" ;;
@@ -609,6 +610,12 @@ ai0_run() {
     _hello_pt="${AI0_TMP}/hello_pt"
     _hello_env="${AI0_TMP}/hello_env"
     _hello_ch="$(channel_id "hello" 0)"
+    _mode_val="approval"
+    if [ "$AI0_BG" = "1" ]; then
+        _mode_val="background"
+    elif [ "$AI0_AUTO" = "1" ]; then
+        _mode_val="auto"
+    fi
     _write_hello() {
         cat > "$_hello_pt" <<EOF
 PROTO=stream-v1
@@ -620,7 +627,7 @@ HOST=${AI0_HOST}
 USER=${AI0_USER}
 CWD=${AI0_CWD}
 SHELL=${AI0_SHELL}
-MODE=$( [ "$AI0_BG" = "1" ] && echo "background" || { [ "$AI0_AUTO" = "1" ] && echo "auto" || echo "approval"; } )
+MODE=${_mode_val}
 EOF
         ai0_seal_file "hello" 0 "$_hello_pt" "$_hello_env"
     }
@@ -915,12 +922,14 @@ while :; do
         command -v bash >/dev/null 2>&1 && _run_shell="bash"
 
         {
-            printf 'unset AI0_SID AI0_KEY AI0_ENC_KEY AI0_MAC_KEY AI0_FALLBACK\n'
+            printf 'unset AI0_SID AI0_KEY AI0_ENC_KEY AI0_MAC_KEY AI0_RELAY AI0_FALLBACK AI0_AUTO AI0_BG AI0_KEEP_OPEN\n'
             printf 'cd %s 2>/dev/null || true\n' "'$(printf '%s' "$AI0_CWD" | sed "s/'/'\\\\''/g")'"
             cat "$_cmd_body"
             printf '\n__ai0_rc=$?\n'
             printf 'pwd > %s\n' "'$(printf '%s' "$_pwd_file" | sed "s/'/'\\\\''/g")'"
+            # shellcheck disable=SC2016
             printf 'printf "%%d" "$__ai0_rc" > %s\n' "'$(printf '%s' "$_rc_file" | sed "s/'/'\\\\''/g")'"
+            # shellcheck disable=SC2016
             printf 'exit "$__ai0_rc"\n'
         } > "$_run_script"
 

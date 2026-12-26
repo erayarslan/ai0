@@ -98,6 +98,13 @@ ai0_open_file() {
     return 0
 }
 
+is_valid_relay_url() {
+    case "$1" in
+        https://*|ntfy://*|http://127.0.0.1*|http://localhost*|ntfy+http://127.0.0.1*|ntfy+http://localhost*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 is_ntfy_relay() {
     case "$1" in
         ntfy://*|ntfy+http://*|https://ntfy.sh|https://ntfy.sh/*) return 0 ;;
@@ -157,6 +164,7 @@ relay_get_ntfy_file() {
     curl -sSN $_rgn_proto --max-time "$_rgn_timeout" \
         "${_rgn_base}/${_rgn_ch}/json?since=all" > "$_rgn_stream" 2>/dev/null &
     _rgn_pid=$!
+    printf '%s\n' "$_rgn_pid" > "${AI0_TMP}/curl.pid" 2>/dev/null || true
     while kill -0 "$_rgn_pid" 2>/dev/null; do
         if grep -q '"event":"message".*}[[:space:]]*$' "$_rgn_stream" 2>/dev/null && [ "$(tail -c 1 "$_rgn_stream" | wc -l | awk '{print $1}')" -eq 1 ]; then
             kill "$_rgn_pid" 2>/dev/null || true
@@ -165,6 +173,7 @@ relay_get_ntfy_file() {
         sleep 0.2 2>/dev/null || sleep 1
     done
     wait "$_rgn_pid" 2>/dev/null || true
+    rm -f "${AI0_TMP}/curl.pid"
     _rgn_line="$(awk '/"event":"message"/ && /\}[[:space:]]*$/ { last=$0 } END { if (last != "") print last }' "$_rgn_stream" 2>/dev/null || true)"
     rm -f "$_rgn_stream"
     if [ -n "$_rgn_line" ]; then
@@ -204,12 +213,23 @@ relay_get_file() {
         https://*) _rg_proto="--proto =https --tlsv1.2" ;;
     esac
     _rg_t0="$(date +%s)"
+    _rg_cf="${AI0_TMP}/rg_code.$$"
     : > "$_rg_file"
+    : > "$_rg_cf"
     # shellcheck disable=SC2086
-    _rg_code="$(curl -sS $_rg_proto --max-time "$_rg_timeout" \
+    curl -sS $_rg_proto --max-time "$_rg_timeout" \
         -o "$_rg_file" -w '%{http_code}' \
-        "${_rg_base}/${_rg_ch}" 2>/dev/null)" || _rg_code="000"
-    if [ "$_rg_code" = "200" ] && [ -s "$_rg_file" ]; then
+        "${_rg_base}/${_rg_ch}" > "$_rg_cf" 2>/dev/null &
+    _rg_pid=$!
+    printf '%s\n' "$_rg_pid" > "${AI0_TMP}/curl.pid" 2>/dev/null || true
+    set +e
+    wait "$_rg_pid" 2>/dev/null
+    _rg_rc=$?
+    set -e
+    rm -f "${AI0_TMP}/curl.pid"
+    _rg_code="$(cat "$_rg_cf" 2>/dev/null || echo "000")"
+    rm -f "$_rg_cf"
+    if [ "$_rg_rc" -eq 0 ] && [ "$_rg_code" = "200" ] && [ -s "$_rg_file" ]; then
         return 0
     fi
     if [ $(( $(date +%s) - _rg_t0 )) -lt 2 ]; then
@@ -326,14 +346,29 @@ cmd_init() {
     _ref="${AI0_REF:-main}"
     while [ $# -gt 0 ]; do
         case "$1" in
-            --relay) AI0_RELAY="$2"; _relay_custom=1; shift 2 ;;
-            --fallback) AI0_FALLBACK="$2"; shift 2 ;;
-            --repo) _repo="$2"; shift 2 ;;
-            --ref) _ref="$2"; shift 2 ;;
+            --relay)
+                [ $# -ge 2 ] || { echo "[ai0-agent] error: missing value for --relay" >&2; exit 2; }
+                AI0_RELAY="$2"; _relay_custom=1; shift 2 ;;
+            --fallback)
+                [ $# -ge 2 ] || { echo "[ai0-agent] error: missing value for --fallback" >&2; exit 2; }
+                AI0_FALLBACK="$2"
+                [ "$AI0_FALLBACK" = "none" ] && AI0_FALLBACK=""
+                shift 2 ;;
+            --no-fallback) AI0_FALLBACK=""; shift ;;
+            --repo)
+                [ $# -ge 2 ] || { echo "[ai0-agent] error: missing value for --repo" >&2; exit 2; }
+                _repo="$2"; shift 2 ;;
+            --ref)
+                [ $# -ge 2 ] || { echo "[ai0-agent] error: missing value for --ref" >&2; exit 2; }
+                _ref="$2"; shift 2 ;;
             *) echo "[ai0-agent] unknown option: $1" >&2; exit 2 ;;
         esac
     done
     AI0_RELAY="${AI0_RELAY%/}"
+    if ! is_valid_relay_url "$AI0_RELAY"; then
+        echo "[ai0-agent] error: relay URL must use https:// or ntfy:// (or localhost http:// for testing): ${AI0_RELAY}" >&2
+        exit 2
+    fi
     if [ "$AI0_FALLBACK" = "__DEFAULT__" ]; then
         if [ "$_relay_custom" -eq 0 ] && [ "$AI0_RELAY" = "https://ppng.io" ]; then
             AI0_FALLBACK="https://ntfy.sh"
@@ -342,10 +377,14 @@ cmd_init() {
         fi
     fi
     AI0_FALLBACK="${AI0_FALLBACK%/}"
+    if [ -n "$AI0_FALLBACK" ] && ! is_valid_relay_url "$AI0_FALLBACK"; then
+        echo "[ai0-agent] error: fallback relay URL must use https:// or ntfy:// (or localhost http:// for testing): ${AI0_FALLBACK}" >&2
+        exit 2
+    fi
 
     # Fast health check on default ppng.io; automatically switch to fallback (ntfy.sh) if ppng.io is down
     if [ "$_relay_custom" -eq 0 ] && [ "$AI0_RELAY" = "https://ppng.io" ] && [ -n "$AI0_FALLBACK" ]; then
-        _hc="$(curl -sS --proto =https --tlsv1.2 --max-time 4 -o /dev/null -w '%{http_code}' "https://ppng.io/version" 2>/dev/null || echo "000")"
+        _hc="$(curl -sS --proto =https --tlsv1.2 --max-time 4 -o /dev/null -w '%{http_code}' "https://ppng.io/version" 2>/dev/null)" || _hc="000"
         if [ "$_hc" != "200" ]; then
             echo "[ai0-agent] notice: primary relay https://ppng.io unreachable (HTTP ${_hc}); using fallback ${AI0_FALLBACK}" >&2
             AI0_RELAY="$AI0_FALLBACK"
@@ -448,6 +487,11 @@ cmd_wait() {
             sleep 0.2 2>/dev/null || sleep 1
         done
         kill "$_p1" "$_p2" 2>/dev/null || true
+        for _cp in "${_win_dir}/primary_tmp/curl.pid" "${_win_dir}/fallback_tmp/curl.pid"; do
+            if [ -s "$_cp" ]; then
+                kill "$(cat "$_cp" 2>/dev/null)" 2>/dev/null || true
+            fi
+        done
         wait "$_p1" "$_p2" 2>/dev/null || true
         if [ -f "${_win_dir}/winner" ]; then
             _won_relay="$(cat "${_win_dir}/winner_relay")"

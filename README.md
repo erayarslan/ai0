@@ -1,6 +1,8 @@
 # ai0
 
 [![CI](https://github.com/erayarslan/ai0/actions/workflows/ci.yml/badge.svg)](https://github.com/erayarslan/ai0/actions/workflows/ci.yml)
+[![Security Lint](https://github.com/erayarslan/ai0/actions/workflows/security.yml/badge.svg)](https://github.com/erayarslan/ai0/actions/workflows/security.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/erayarslan/ai0/badge)](https://scorecard.dev/viewer/?uri=github.com/erayarslan/ai0)
 [![License: MIT](https://img.shields.io/badge/License-MIT-gray.svg)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Linux%20%7C%20macOS%20%7C%20Windows-blue.svg)](#quick-start)
 
@@ -82,6 +84,7 @@ You can also stop it locally on the remote PC anytime with `kill <PID>` (Linux/m
 - **Background by default, never permanent**: survives closing your terminal, but stops on `close`, idle timeout, `kill`, or reboot.
 - **Full shell + file transfer**: live command output, automatic command timeouts, persistent working directory, and file upload/download.
 - **End-to-end encrypted**: traffic passes through [`ppng.io`](https://github.com/nwtgck/piping-server) (with automatic fallback to [`ntfy.sh`](https://ntfy.sh) if `ppng.io` is unreachable, or your own relay), which only ever sees encrypted data.
+- **100% auditable, zero binaries**: no compiled binaries, no dependencies, and no obfuscation — just plain POSIX shell and pure 7-bit ASCII PowerShell you (or your agent) can inspect in two minutes. See [SECURITY.md](SECURITY.md) for the full threat model, commit/tag pinning (`--ref`), and manual approval mode (`--prompt` / `-Prompt`).
 
 ---
 

@@ -923,7 +923,13 @@ exit `$__rc
 
             if ($timedOut -eq 0) {
                 if (Test-Path -LiteralPath $rcFile) {
-                    $rc = [int]([System.IO.File]::ReadAllText($rcFile, $Utf8NoBom)).Trim()
+                    $rcRaw = ([System.IO.File]::ReadAllText($rcFile, $Utf8NoBom)).Trim()
+                    $parsedRc = 0
+                    if ([int]::TryParse($rcRaw, [ref]$parsedRc)) {
+                        $rc = $parsedRc
+                    } else {
+                        $rc = $proc.ExitCode
+                    }
                 } else {
                     $rc = $proc.ExitCode
                 }
