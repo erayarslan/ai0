@@ -59,7 +59,7 @@ Then reply to the user with **ALL THREE ready-to-copy fenced code blocks** (one 
   <SID>:<KEY>
   ```
 
-*(Include any `--relay` / `-Relay` flag printed by `init` if a custom relay was used, and replace `<SID>:<KEY>` with the exact `TOKEN` printed by `init`. Do **not** log or commit the `0600` state file.)*
+*(Use the **exact default commands printed by `init`** as-is — default mode is detached background with auto-approve and automatic terminal close. Do **NOT** add `--prompt`/`-Prompt`, `--fg`/`-Fg`, or `--keep-open`/`-KeepOpen`, and do not tell the user to keep the terminal open, unless the user explicitly asks for manual per-command approval or foreground mode. Include any `--relay`/`-Relay` flag printed by `init` if a custom relay was used, replace `<SID>:<KEY>` with the exact `TOKEN` printed by `init`, and do **not** log or commit the `0600` state file.)*
 
 **Important**: Do **NOT** tell the user "tell me when you're connected" — end your turn cleanly after starting the background `wait` command so you automatically wake up and report the connected host (`USER@HOST`, `OS`, `CWD`) as soon as `wait` outputs `CONNECTED=1`.
 

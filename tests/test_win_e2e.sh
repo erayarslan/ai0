@@ -225,4 +225,20 @@ PY
     ;;
 esac
 
+echo "=== 5. In-memory ScriptBlock foreground mode (-Fg) without \$script: scope errors ==="
+FG_INIT="$(AI0_RELAY="$RELAY" sh "$AGENT" init --repo erayarslan/ai0)"
+FG_STATE="$(printf '%s\n' "$FG_INIT" | awk -F= '/^STATE_FILE=/{print $2}')"
+FG_TOK="$(printf '%s\n' "$FG_INIT" | awk -F= '/^TOKEN=/{print $2}')"
+FG_LOG="${TEST_TMP}/fg_win.log"
+printf '%s\n' "$FG_TOK" | powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((Get-Content -Raw '$PS1_WIN'))) -Fg -Relay '$RELAY'" >"$FG_LOG" 2>&1 &
+FG_PROC=$!
+FG_WAIT="$(sh "$AGENT" wait "$FG_STATE" 45 | strip_cr)"
+grep -q "^CONNECTED=1$" <<< "$FG_WAIT" && grep -q "^MODE=auto$" <<< "$FG_WAIT" || { cat "$FG_LOG" >&2; kill "$FG_PROC" 2>/dev/null || true; fail "Windows -Fg ScriptBlock handshake failed: $FG_WAIT"; }
+FG_R1="$(sh "$AGENT" exec "$FG_STATE" 'Write-Output "fg_scriptblock_ok"' 30 | strip_cr)"
+grep -q "^fg_scriptblock_ok$" <<< "$FG_R1" && grep -q "^EXIT=0$" <<< "$FG_R1" || { cat "$FG_LOG" >&2; kill "$FG_PROC" 2>/dev/null || true; fail "Windows -Fg ScriptBlock exec failed: $FG_R1"; }
+FG_CL="$(sh "$AGENT" close "$FG_STATE" | strip_cr)"
+grep -q "^CLOSED=1$" <<< "$FG_CL" || { kill "$FG_PROC" 2>/dev/null || true; fail "Windows -Fg ScriptBlock close failed: $FG_CL"; }
+wait "$FG_PROC" 2>/dev/null || true
+echo "   OK In-memory ScriptBlock -Fg mode verified (zero \$script: scope errors)"
+
 echo "ALL WINDOWS AI0 E2E TESTS PASSED."

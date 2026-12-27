@@ -158,21 +158,28 @@ if ((-not $Fg) -and (-not $BgChild)) {
 
     $psExe = (Get-Process -Id $PID).Path
     $cwdPath = (Get-Location).Path
-    $argStr = @(
+    $argParts = @(
         "-NoProfile",
         "-ExecutionPolicy", "Bypass",
         "-File", "`"$bgScript`"",
         "-BgChild",
         "-Auto",
-        "-Relay", "`"$Relay`"",
-        "-Fallback", "`"$Fallback`"",
+        "-Relay", "`"$Relay`""
+    )
+    if ([string]::IsNullOrEmpty($Fallback)) {
+        $argParts += "-NoFallback"
+    } else {
+        $argParts += @("-Fallback", "`"$Fallback`"")
+    }
+    $argParts += @(
         "-LogFile", "`"$bgLog`"",
         "-PidFile", "`"$bgPidFile`"",
         "-SelfScript", "`"$bgScript`"",
         "-PollTimeoutSec", "$PollTimeoutSec",
         "-MaxIdleSec", "$MaxIdleSec",
         "-DefaultCmdTimeoutSec", "$DefaultCmdTimeoutSec"
-    ) -join " "
+    )
+    $argStr = $argParts -join " "
 
     $bgPid = 0
     $cimDetached = $false
@@ -264,6 +271,13 @@ if ($BgChild) {
     if ($LogFile) {
         try { Start-Transcript -Path $LogFile -Force | Out-Null } catch {}
     }
+}
+
+# Mutable shared state table so functions work identically under both -File and
+# in-memory `& ([scriptblock]::Create((irm ...)))` (-Fg / -Prompt) without $script: scope issues.
+$Ai0State = @{
+    Relay = $Relay
+    AutoApprove = $AutoApprove
 }
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -390,7 +404,7 @@ function Unprotect-Ai0Message([string]$ExpectedDir, [int]$ExpectedSeq, [string]$
 
 function Send-Relay([string]$Channel, [string]$Body, [int]$TimeoutSec = 45) {
     $t0 = Get-Date
-    $base = Get-RelayHttpBase $script:Relay
+    $base = Get-RelayHttpBase $Ai0State["Relay"]
     $client = New-Object System.Net.Http.HttpClient
     $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
     $ok = $false
@@ -412,7 +426,7 @@ function Send-Relay([string]$Channel, [string]$Body, [int]$TimeoutSec = 45) {
 function Receive-NtfyRelay([string]$Channel, [int]$TimeoutSec = 55) {
     $t0 = Get-Date
     $deadline = $t0.AddSeconds($TimeoutSec)
-    $base = Get-RelayHttpBase $script:Relay
+    $base = Get-RelayHttpBase $Ai0State["Relay"]
     $cts = New-Object System.Threading.CancellationTokenSource([TimeSpan]::FromSeconds($TimeoutSec))
     $ct = $cts.Token
     $client = New-Object System.Net.Http.HttpClient
@@ -481,11 +495,11 @@ function Receive-NtfyRelay([string]$Channel, [int]$TimeoutSec = 55) {
 }
 
 function Receive-Relay([string]$Channel, [int]$TimeoutSec = 55) {
-    if (Test-IsNtfyRelay $script:Relay) {
+    if (Test-IsNtfyRelay $Ai0State["Relay"]) {
         return Receive-NtfyRelay $Channel $TimeoutSec
     }
     $t0 = Get-Date
-    $base = Get-RelayHttpBase $script:Relay
+    $base = Get-RelayHttpBase $Ai0State["Relay"]
     $client = New-Object System.Net.Http.HttpClient
     $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
     $txt = $null
@@ -583,11 +597,12 @@ function Resolve-TargetPath([string]$Cwd, [string]$PathArg) {
 }
 
 function Request-Approval() {
-    if ($script:AutoApprove) { return "allow" }
+    if ($Ai0State["AutoApprove"]) { return "allow" }
     $ans = Read-Host "[ai0] Allow? [y]es / [N]o / [a]lways / [q]uit"
-    switch -CaseSensitive ($ans.Trim().ToLowerInvariant()) {
+    $ansClean = if ($null -ne $ans) { $ans.Trim().ToLowerInvariant() } else { "" }
+    switch -CaseSensitive ($ansClean) {
         { $_ -in @("y", "yes") }    { return "allow" }
-        { $_ -in @("a", "always") } { $script:AutoApprove = $true; return "allow" }
+        { $_ -in @("a", "always") } { $Ai0State["AutoApprove"] = $true; return "allow" }
         { $_ -in @("q", "quit") }   { return "quit" }
         default                     { return "deny" }
     }
@@ -622,28 +637,28 @@ try {
         $hp = @(
             "PROTO=stream-v1",
             "FEATURES=stream,timeout,push,pull,bg,ntfy",
-            "RELAY=${script:Relay}",
+            "RELAY=$($Ai0State['Relay'])",
             "OS=Windows",
             "ARCH=${Ai0Arch}",
             "HOST=${Ai0Host}",
             "USER=${Ai0User}",
             "CWD=${Ai0Cwd}",
             "SHELL=powershell",
-            "MODE=$(if ($BgChild) { 'background' } elseif ($AutoApprove) { 'auto' } else { 'approval' })"
+            "MODE=$(if ($BgChild) { 'background' } elseif ($Ai0State['AutoApprove']) { 'auto' } else { 'approval' })"
         ) -join "`n"
         return Protect-Ai0Message "hello" 0 ($hp + "`n")
     }
 
     $connected = $false
-    $hasFallback = (-not [string]::IsNullOrEmpty($Fallback)) -and ($Fallback -ne $script:Relay)
+    $hasFallback = (-not [string]::IsNullOrEmpty($Fallback)) -and ($Fallback -ne $Ai0State["Relay"])
     $primaryTries = if ($hasFallback) { 2 } else { 10 }
     $primaryTo = if ($hasFallback) { 15 } else { 45 }
-    if ($hasFallback -and (-not (Test-IsNtfyRelay $script:Relay))) {
+    if ($hasFallback -and (-not (Test-IsNtfyRelay $Ai0State["Relay"]))) {
         $hcClient = New-Object System.Net.Http.HttpClient
         $hcClient.Timeout = [TimeSpan]::FromSeconds(4)
         $hcOk = $false
         try {
-            $hcBase = Get-RelayHttpBase $script:Relay
+            $hcBase = Get-RelayHttpBase $Ai0State["Relay"]
             $hcResp = $hcClient.GetAsync("${hcBase}/version").GetAwaiter().GetResult()
             $hcOk = $hcResp.IsSuccessStatusCode
         } catch {
@@ -661,8 +676,8 @@ try {
         Write-Host "[ai0] Handshake retry (${try}/${primaryTries})..."
     }
     if ((-not $connected) -and $hasFallback) {
-        Write-Host "[ai0] Primary relay ($($script:Relay)) unreachable; falling back to ${Fallback}..."
-        $script:Relay = $Fallback
+        Write-Host "[ai0] Primary relay ($($Ai0State['Relay'])) unreachable; falling back to ${Fallback}..."
+        $Ai0State["Relay"] = $Fallback
         $helloEnv = Build-HelloEnvelope
         for ($try = 1; $try -le 6; $try++) {
             if (Send-Relay $helloCh $helloEnv 30) { $connected = $true; break }
@@ -674,7 +689,7 @@ try {
         exit 1
     }
 
-    Write-Host "[ai0] Connected via $($script:Relay)! Waiting for commands..."
+    Write-Host "[ai0] Connected via $($Ai0State['Relay'])! Waiting for commands..."
 
     # Step 2: Command / Transfer loop
     $seq = 1
