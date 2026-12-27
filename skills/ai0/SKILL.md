@@ -37,14 +37,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File <skill-dir>/scripts/ai0-agen
 
 *(Uses `https://ppng.io` by default with automatic E2EE fallback to `https://ntfy.sh` if `ppng.io` is unreachable. Pass `--relay https://...` to force `https://ntfy.sh` or a self-hosted Piping/ntfy server; custom relays disable public fallback automatically.)*
 
-**Immediately start `wait` as a background / async shell command in the SAME turn BEFORE replying to the user** (so the relay is already listening and your runtime wakes you up automatically the moment the target PC connects):
+**Immediately start `wait` as a background / async shell command in the SAME turn BEFORE replying to the user** — launch it **non-blocking** (return after ≤ 1 s without waiting for `wait` to finish; the user cannot connect until you reply with the token!):
 
 ```sh
 sh <skill-dir>/scripts/ai0-agent.sh wait <STATE_FILE> 300
 ```
 *(On native Windows without `sh`, use `powershell -NoProfile -ExecutionPolicy Bypass -File <skill-dir>/scripts/ai0-agent.ps1 ...` for `wait`, `exec`, `push`, `pull`, and `close`.)*
 
-Then reply to the user with **ALL THREE ready-to-copy fenced code blocks** (one for **Linux / macOS**, one for **Windows PowerShell**, and the **Session token** to paste at the hidden prompt so credentials never enter shell history or `ps aux`):
+Then **reply immediately** with **ALL THREE ready-to-copy fenced code blocks** (one for **Linux / macOS**, one for **Windows PowerShell**, and the **Session token** to paste at the hidden prompt so credentials never enter shell history or `ps aux`):
 
 - **Linux / macOS**:
   ```sh
@@ -61,7 +61,9 @@ Then reply to the user with **ALL THREE ready-to-copy fenced code blocks** (one 
 
 *(Use the **exact default commands printed by `init`** as-is — default mode is detached background with auto-approve and automatic terminal close. Do **NOT** add `--prompt`/`-Prompt`, `--fg`/`-Fg`, or `--keep-open`/`-KeepOpen`, and do not tell the user to keep the terminal open, unless the user explicitly asks for manual per-command approval or foreground mode. Include any `--relay`/`-Relay` flag printed by `init` if a custom relay was used, replace `<SID>:<KEY>` with the exact `TOKEN` printed by `init`, and do **not** log or commit the `0600` state file.)*
 
-**Important**: Do **NOT** tell the user "tell me when you're connected" — end your turn cleanly after starting the background `wait` command so you automatically wake up and report the connected host (`USER@HOST`, `OS`, `CWD`) as soon as `wait` outputs `CONNECTED=1`.
+**Important**:
+- On runtimes that automatically wake you up when a background command finishes (e.g. Antigravity), end your turn cleanly after starting `wait` — do **NOT** ask "tell me when you're connected"; report the connected host (`USER@HOST`, `OS`, `CWD`) automatically when `wait` outputs `CONNECTED=1`.
+- On runtimes without automatic background wakeup (e.g. Codex), `wait` still completes silently in the background as soon as the user connects — briefly tell the user they can send their first request right after the remote terminal closes, and check the completed `wait` output before running `exec`.
 
 ### 2. Connection handshake (`wait` output)
 
@@ -101,9 +103,11 @@ sh <skill-dir>/scripts/ai0-agent.sh push <STATE_FILE> <local_file> <remote_path>
 sh <skill-dir>/scripts/ai0-agent.sh pull <STATE_FILE> <remote_path> <local_file> [timeout_sec]
 ```
 
-### 5. Close the session (`close`)
+### 5. Keep the session open — close only when asked (`close`)
 
-Always close the session when finished:
+**Do NOT close the session after running a command or finishing a single task.** Keep `<STATE_FILE>` active across multiple user turns until the user explicitly asks to close, kill, stop, or disconnect the session (or the remote idle timeout expires).
+
+Only run `close` when the user asks to end/kill the session:
 
 ```sh
 sh <skill-dir>/scripts/ai0-agent.sh close <STATE_FILE>
