@@ -528,6 +528,9 @@ function Invoke-Init([string[]]$CmdArgs) {
     if ((-not [string]::IsNullOrEmpty($fallback)) -and ($fallback -ne "https://ntfy.sh")) {
         $shFlags += " --fallback ${fallback}"
         $psFlags += " -Fallback ${fallback}"
+    } elseif ([string]::IsNullOrEmpty($fallback) -and ($relay -eq "https://ppng.io")) {
+        $shFlags += " --no-fallback"
+        $psFlags += " -NoFallback"
     }
     if ($shFlags) {
         $shCmd += " -s --${shFlags}"
@@ -845,13 +848,22 @@ function Invoke-Exec([string[]]$CmdArgs) {
     [Console]::Out.Flush()
 }
 
+function Resolve-LocalPath([string]$PathArg) {
+    $homeDir = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
+    if ($PathArg -eq "~") { return $homeDir }
+    if ($PathArg.StartsWith("~/") -or $PathArg.StartsWith("~\")) {
+        return [System.IO.Path]::GetFullPath((Join-Path $homeDir $PathArg.Substring(2)))
+    }
+    return [System.IO.Path]::GetFullPath($PathArg)
+}
+
 function Invoke-Push([string[]]$CmdArgs) {
     if ($CmdArgs.Length -lt 3) {
         [Console]::Error.WriteLine("usage: ai0-agent.ps1 push <state_file> <local_file> <remote_path> [timeout_sec]")
         exit 2
     }
     $stateFile = $CmdArgs[0]
-    $localFile = $CmdArgs[1]
+    $localFile = Resolve-LocalPath $CmdArgs[1]
     $remotePath = $CmdArgs[2]
     $timeout = if ($CmdArgs.Length -ge 4) { [int]$CmdArgs[3] } else { 120 }
     if (-not (Test-Path -LiteralPath $localFile -PathType Leaf)) {
@@ -974,7 +986,7 @@ function Invoke-Pull([string[]]$CmdArgs) {
         exit 1
     }
 
-    $fullLocal = [System.IO.Path]::GetFullPath($localFile)
+    $fullLocal = Resolve-LocalPath $localFile
     $parent = Split-Path -Parent $fullLocal
     if ($parent -and (-not (Test-Path -LiteralPath $parent))) {
         New-Item -ItemType Directory -Path $parent -Force | Out-Null

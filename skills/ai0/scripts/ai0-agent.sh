@@ -411,6 +411,9 @@ cmd_init() {
     if [ -n "$AI0_FALLBACK" ] && [ "$AI0_FALLBACK" != "https://ntfy.sh" ]; then
         _sh_flags="${_sh_flags} --fallback ${AI0_FALLBACK}"
         _ps_flags="${_ps_flags} -Fallback ${AI0_FALLBACK}"
+    elif [ -z "$AI0_FALLBACK" ] && [ "$AI0_RELAY" = "https://ppng.io" ]; then
+        _sh_flags="${_sh_flags} --no-fallback"
+        _ps_flags="${_ps_flags} -NoFallback"
     fi
     if [ -n "$_sh_flags" ]; then
         _sh_cmd="${_sh_cmd} -s --${_sh_flags}"

@@ -155,7 +155,7 @@ is_valid_creds() {
 parse_token() {
     # Strip CR, bracketed-paste escape wrappers (ESC[200~ / ESC[201~), surrounding whitespace & quotes (POSIX + BSD sed safe)
     _pt_esc="$(printf '\033')"
-    _pt_raw="$(printf '%s' "$1" | tr -d '\r' | sed "s/^[[:space:]]*//; s/[[:space:]]*\$//; s/^${_pt_esc}\\[200~//; s/${_pt_esc}\\[201~\$//; s/^[\"']//; s/[\"']\$//")"
+    _pt_raw="$(printf '%s' "$1" | tr -d '\r' | sed "s/^[[:space:]]*//; s/[[:space:]]*\$//; s/^${_pt_esc}\\[200~//; s/${_pt_esc}\\[201~\$//; s/^[[:space:]]*//; s/[[:space:]]*\$//; s/^[\"']//; s/[\"']\$//; s/^[[:space:]]*//; s/[[:space:]]*\$//")"
     AI0_SID=""
     AI0_KEY=""
     case "$_pt_raw" in
